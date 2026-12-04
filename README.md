@@ -4,6 +4,19 @@
 
 ---
 
+## 界面预览
+
+### 1. 运行概览、实时流量与系统健康自检
+![运行概览](docs/images/dashboard.jpg)
+
+### 2. `v2rayN` 风格节点列表、真延迟测速与快捷键导入
+![节点管理](docs/images/nodes.png)
+
+### 3. 局域网在线设备扫描与按 MAC 独立分流策略
+![设备分流](docs/images/devices.png)
+
+---
+
 ## 核心特性
 
 - **原生抗封锁数据面**：直接使用上游 `XTLS/Xray-core`（26.x+），完整支持 `VLESS` 后量子加密（`mlkem768x25519plus`）、`REALITY`（含 `mldsa65Verify` / `pqv`）、`XTLS-Vision`、`XHTTP`（`extra` / `xPaddingBytes`）、`Hysteria2`（`ECH` + `Salamander` 混淆 + 自动探测叶子证书 SHA256 指纹固定）及自定义 Outbound JSON 原样透传。

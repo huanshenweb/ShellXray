@@ -1,0 +1,382 @@
+@import "tailwindcss";
+
+/* ───────────────────────── 设计令牌 ─────────────────────────
+   颜色全部走 CSS 变量：暗色为默认；浅色由系统偏好(auto)或用户手动选择(data-theme="light")覆盖。
+   字号用 rem 并随视口放大(见下方 html 规则)：大屏上整个界面等比变大，而不是只留下一堆小字。 */
+@theme static {
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, "PingFang SC",
+    "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", "Hiragino Sans GB", sans-serif;
+  --font-mono: ui-monospace, "Cascadia Mono", "SF Mono", "JetBrains Mono", Consolas, "Liberation Mono",
+    monospace;
+
+  --color-bg: var(--c-bg);
+  --color-surface: var(--c-surface);
+  --color-surface-2: var(--c-surface-2);
+  --color-surface-3: var(--c-surface-3);
+  --color-line: var(--c-line);
+  --color-line-strong: var(--c-line-strong);
+  --color-fg: var(--c-fg);
+  --color-fg-muted: var(--c-fg-muted);
+  --color-fg-subtle: var(--c-fg-subtle);
+  --color-accent: var(--c-accent);
+  --color-accent-fg: var(--c-accent-fg);
+  --color-ok: var(--c-ok);
+  --color-warn: var(--c-warn);
+  --color-bad: var(--c-bad);
+  --color-info: var(--c-info);
+  --color-violet: var(--c-violet);
+  --color-fuchsia: var(--c-fuchsia);
+}
+
+:root {
+  color-scheme: dark;
+  --c-bg: #0a0e16;
+  --c-surface: #111723;
+  --c-surface-2: #161e2d;
+  --c-surface-3: #1e283b;
+  --c-line: #232e42;
+  --c-line-strong: #34435f;
+  --c-fg: #e8edf7;
+  --c-fg-muted: #9aa8c0;
+  --c-fg-subtle: #66738d;
+  --c-accent: #6c8cff;
+  --c-accent-fg: #ffffff;
+  --c-ok: #34d399;
+  --c-warn: #fbbf24;
+  --c-bad: #fb7185;
+  --c-info: #38bdf8;
+  --c-violet: #a78bfa;
+  --c-fuchsia: #e879f9;
+  --shadow-pop: 0 18px 50px -12px rgb(0 0 0 / 0.65), 0 0 0 1px rgb(255 255 255 / 0.04);
+  --glow-ok: 0 0 0 4px rgb(52 211 153 / 0.14), 0 0 28px rgb(52 211 153 / 0.35);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) {
+    color-scheme: light;
+    --c-bg: #f2f5fb;
+    --c-surface: #ffffff;
+    --c-surface-2: #f6f8fc;
+    --c-surface-3: #eceff7;
+    --c-line: #e1e7f1;
+    --c-line-strong: #c9d2e3;
+    --c-fg: #0f172a;
+    --c-fg-muted: #475569;
+    --c-fg-subtle: #8090a8;
+    --c-accent: #3d62ee;
+    --c-ok: #059669;
+    --c-warn: #b45309;
+    --c-bad: #e11d48;
+    --c-info: #0284c7;
+    --c-violet: #7c3aed;
+    --c-fuchsia: #c026d3;
+    --shadow-pop: 0 18px 50px -14px rgb(15 23 42 / 0.28), 0 0 0 1px rgb(15 23 42 / 0.06);
+    --glow-ok: 0 0 0 4px rgb(5 150 105 / 0.12), 0 0 26px rgb(5 150 105 / 0.28);
+  }
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --c-bg: #f2f5fb;
+  --c-surface: #ffffff;
+  --c-surface-2: #f6f8fc;
+  --c-surface-3: #eceff7;
+  --c-line: #e1e7f1;
+  --c-line-strong: #c9d2e3;
+  --c-fg: #0f172a;
+  --c-fg-muted: #475569;
+  --c-fg-subtle: #8090a8;
+  --c-accent: #3d62ee;
+  --c-ok: #059669;
+  --c-warn: #b45309;
+  --c-bad: #e11d48;
+  --c-info: #0284c7;
+  --c-violet: #7c3aed;
+  --c-fuchsia: #c026d3;
+  --shadow-pop: 0 18px 50px -14px rgb(15 23 42 / 0.28), 0 0 0 1px rgb(15 23 42 / 0.06);
+  --glow-ok: 0 0 0 4px rgb(5 150 105 / 0.12), 0 0 26px rgb(5 150 105 / 0.28);
+}
+
+@layer base {
+  /* 根字号随视口宽度放大：1280px→16px、1920px→17.6px、2560px→19.2px、3840px→22.4px，
+     再乘以用户在「设置 → 界面」里选的缩放比。所有尺寸都是 rem，整个界面等比缩放 */
+  html {
+    font-size: calc(clamp(15px, 12.8px + 0.25vw, 26px) * var(--ui-scale, 1));
+    -webkit-text-size-adjust: 100%;
+    scrollbar-width: thin;
+    scrollbar-color: var(--c-line-strong) transparent;
+  }
+  body {
+    margin: 0;
+    background: var(--c-bg);
+    color: var(--c-fg);
+    font-family: var(--font-sans);
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--c-line-strong) transparent;
+  }
+  ::-webkit-scrollbar {
+    width: 0.6rem;
+    height: 0.6rem;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: var(--c-line-strong);
+    border-radius: 999px;
+    border: 2px solid transparent;
+    background-clip: content-box;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: var(--c-fg-subtle);
+    background-clip: content-box;
+    border: 2px solid transparent;
+  }
+  ::selection {
+    background: color-mix(in oklab, var(--c-accent) 38%, transparent);
+  }
+  input[type="checkbox"],
+  input[type="radio"],
+  input[type="range"] {
+    accent-color: var(--c-accent);
+  }
+  button {
+    cursor: pointer;
+  }
+  button:disabled {
+    cursor: not-allowed;
+  }
+  :focus-visible {
+    outline: 2px solid color-mix(in oklab, var(--c-accent) 70%, transparent);
+    outline-offset: 2px;
+  }
+  code {
+    font-family: var(--font-mono);
+    font-size: 0.92em;
+  }
+}
+
+@layer components {
+  /* —— 卡片 —— */
+  .card {
+    @apply rounded-2xl border border-line bg-surface;
+  }
+  .card-head {
+    @apply flex items-center justify-between gap-3 px-5 pt-4 pb-3;
+  }
+  .card-title {
+    @apply flex items-center gap-2 text-[0.95rem] font-semibold tracking-tight text-fg;
+  }
+  .card-body {
+    @apply px-5 pb-5;
+  }
+
+  /* —— 按钮 —— */
+  .btn {
+    @apply inline-flex shrink-0 items-center justify-center gap-2 rounded-lg border border-line bg-surface-2 px-3.5 py-2 text-sm font-medium whitespace-nowrap text-fg transition-colors select-none;
+  }
+  .btn:hover:not(:disabled) {
+    @apply border-line-strong bg-surface-3;
+  }
+  .btn:disabled {
+    @apply opacity-45;
+  }
+  .btn-primary {
+    @apply border-transparent bg-accent text-accent-fg;
+  }
+  .btn-primary:hover:not(:disabled) {
+    @apply border-transparent bg-accent;
+    filter: brightness(1.1);
+  }
+  .btn-danger {
+    @apply border-bad/30 bg-bad/10 text-bad;
+  }
+  .btn-danger:hover:not(:disabled) {
+    @apply border-bad/50 bg-bad/20;
+  }
+  .btn-ghost {
+    @apply border-transparent bg-transparent text-fg-muted;
+  }
+  .btn-ghost:hover:not(:disabled) {
+    @apply border-transparent bg-surface-3 text-fg;
+  }
+  .btn-sm {
+    @apply gap-1.5 rounded-md px-2.5 py-1.5 text-[0.8rem];
+  }
+  .btn-icon {
+    @apply px-2;
+  }
+
+  /* —— 表单 —— */
+  .input {
+    @apply w-full rounded-lg border border-line bg-bg px-3 py-2 text-sm text-fg transition-colors placeholder:text-fg-subtle;
+  }
+  .input:hover:not(:disabled) {
+    @apply border-line-strong;
+  }
+  .input:focus {
+    @apply border-accent outline-none;
+    box-shadow: 0 0 0 3px color-mix(in oklab, var(--c-accent) 22%, transparent);
+  }
+  .input:disabled {
+    @apply opacity-60;
+  }
+  textarea.input {
+    @apply leading-relaxed;
+  }
+  .field-label {
+    @apply mb-1.5 block text-[0.8rem] font-medium text-fg-muted;
+  }
+  .field-hint {
+    @apply mt-1.5 text-[0.78rem] leading-relaxed text-fg-subtle;
+  }
+
+  /* —— 徽标 —— */
+  .badge {
+    @apply inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[0.72rem] leading-5 font-semibold;
+  }
+  .kbd {
+    @apply inline-flex items-center rounded-md border border-line-strong bg-surface-2 px-1.5 text-[0.72rem] leading-5 font-medium text-fg-muted;
+    font-family: var(--font-mono);
+  }
+
+  /* —— 列表 / 表格 —— */
+  .tbl {
+    @apply w-full border-collapse text-left text-sm;
+  }
+  .tbl thead th {
+    @apply sticky top-0 z-10 border-b border-line bg-surface-2 px-3 py-2.5 text-[0.75rem] font-semibold tracking-wide whitespace-nowrap text-fg-subtle uppercase;
+  }
+  .tbl tbody td {
+    @apply border-b border-line/60 px-3 align-middle;
+  }
+  .tbl-comfortable tbody td {
+    @apply py-3;
+  }
+  .tbl-compact tbody td {
+    @apply py-1.5;
+  }
+  .tbl tbody tr {
+    @apply transition-colors;
+  }
+  .tbl tbody tr:hover {
+    @apply bg-surface-2;
+  }
+
+  /* —— 状态点 —— */
+  .dot {
+    @apply inline-block size-2 shrink-0 rounded-full;
+  }
+  .dot-live {
+    animation: sx-pulse 1.8s ease-in-out infinite;
+  }
+
+  /* —— 侧栏导航 —— */
+  .nav-item {
+    @apply flex w-full items-center gap-3 rounded-xl px-3.5 py-2.5 text-[0.92rem] font-medium text-fg-muted transition-colors;
+  }
+  .nav-item:hover {
+    @apply bg-surface-2 text-fg;
+  }
+  .nav-item[aria-current="page"] {
+    @apply bg-accent/12 text-accent;
+  }
+}
+
+/* —— 动画 —— */
+@keyframes sx-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.8);
+  }
+}
+@keyframes sx-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@keyframes sx-pop {
+  from {
+    opacity: 0;
+    transform: translateY(0.5rem) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+@keyframes sx-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+@keyframes sx-slide-in {
+  from {
+    opacity: 0;
+    transform: translateX(1.5rem);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+@keyframes sx-shimmer {
+  to {
+    background-position: -200% 0;
+  }
+}
+.anim-spin {
+  animation: sx-spin 0.9s linear infinite;
+}
+.anim-pop {
+  animation: sx-pop 0.16s ease-out;
+}
+.anim-fade {
+  animation: sx-fade 0.18s ease-out;
+}
+.anim-slide-in {
+  animation: sx-slide-in 0.2s ease-out;
+}
+.skeleton {
+  background: linear-gradient(90deg, var(--c-surface-2) 25%, var(--c-surface-3) 50%, var(--c-surface-2) 75%);
+  background-size: 200% 100%;
+  animation: sx-shimmer 1.4s linear infinite;
+  border-radius: 0.5rem;
+}
+
+/* —— 页面切换 —— */
+.page-enter-active {
+  transition:
+    opacity 0.16s ease-out,
+    transform 0.16s ease-out;
+}
+.page-leave-active {
+  transition: opacity 0.08s ease-in;
+}
+.page-enter-from {
+  opacity: 0;
+  transform: translateY(0.4rem);
+}
+.page-leave-to {
+  opacity: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  ::before,
+  ::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

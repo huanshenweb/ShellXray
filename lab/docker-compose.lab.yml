@@ -1,0 +1,101 @@
+# ShellXray 实验室：与你正在运行的 shellxray-* 容器完全隔离(独立网段 / 独立容器名 / 独立数据卷)。
+# 用法(在 lab 目录下)：
+#   dev 模式(宿主机浏览器访问 http://127.0.0.1:18090)：
+#       docker compose -f docker-compose.lab.yml -p sxlab up -d
+#   install 模式(完全照真机方式部署：install_xiaomi.sh + cron + firewall include)：
+#       $env:LAB_MODE="install"; docker compose -f docker-compose.lab.yml -p sxlab up -d
+#   用完清理：
+#       docker compose -f docker-compose.lab.yml -p sxlab down -v
+# 需要先把待测二进制放到 lab/shellxray(linux amd64)。
+
+services:
+  router:
+    image: shellxray-router:latest
+    container_name: sxlab-router
+    hostname: XiaoQiang-Lab
+    init: true   # PID 1 = tini，回收 dnsmasq 重启产生的僵尸进程(真机上由 procd/init 回收)
+    entrypoint: ["sh", "/entrypoint.sh"]
+    environment:
+      LAB_MODE: ${LAB_MODE:-dev}
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    sysctls:
+      - net.ipv4.ip_forward=1
+      - net.ipv4.conf.all.route_localnet=1
+      - net.ipv6.conf.all.disable_ipv6=0
+      - net.ipv6.conf.all.forwarding=1
+    # 与真机一致：512 MB 内存、/tmp 是 184 MB 可执行内存盘(容器重启即清空，等同路由器重启)
+    mem_limit: 512m
+    tmpfs:
+      - /tmp:exec,size=184m
+    ports:
+      - "127.0.0.1:18090:8090"
+    volumes:
+      - ./router-entrypoint.sh:/entrypoint.sh:ro
+      - ./shellxray:/opt/shellxray-seed/shellxray:ro
+      - ../scripts:/opt/shellxray-scripts:ro
+      - sxlab_data:/data/ShellXray
+    networks:
+      wan_net:
+        ipv4_address: 149.28.20.2
+      lan_net:
+        ipv4_address: 192.168.41.1
+
+  client:
+    image: shellxray-client:latest
+    container_name: sxlab-client
+    hostname: lab-client-pc
+    entrypoint: ["sh", "/entrypoint.sh"]
+    depends_on:
+      - router
+    cap_add:
+      - NET_ADMIN
+    volumes:
+      - ./client-entrypoint.sh:/entrypoint.sh:ro
+    networks:
+      lan_net:
+        ipv4_address: 192.168.41.100
+
+  node:
+    image: shellxray-test-node:latest
+    container_name: sxlab-node
+    hostname: lab-upstream-node
+    entrypoint: ["sh", "/entrypoint.sh"]
+    depends_on:
+      - target
+    volumes:
+      - ./node-entrypoint.sh:/entrypoint.sh:ro
+    networks:
+      wan_net:
+        ipv4_address: 149.28.20.100
+
+  target:
+    image: shellxray-test-node:latest
+    container_name: sxlab-target
+    hostname: lab-web-target
+    entrypoint: ["sh", "/entrypoint.sh"]
+    volumes:
+      - ./target-entrypoint.sh:/entrypoint.sh:ro
+    networks:
+      wan_net:
+        ipv4_address: 149.28.20.200
+
+volumes:
+  sxlab_data:
+
+networks:
+  wan_net:
+    name: sxlab_wan
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 149.28.20.0/24
+          gateway: 149.28.20.1
+  lan_net:
+    name: sxlab_lan
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 192.168.41.0/24
+          gateway: 192.168.41.254

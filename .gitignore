@@ -1,0 +1,23 @@
+# Rust build artifacts
+backend/target/
+
+# Node dependencies and frontend build output
+frontend/node_modules/
+frontend/dist/
+
+# Compiled release binaries
+dist/
+
+# Docker local binary cache
+docker/cache/
+
+# Logs and local env files
+*.log
+.env
+.env.*
+
+# OS and editor metadata
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

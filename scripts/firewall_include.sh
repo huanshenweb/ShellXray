@@ -1,0 +1,43 @@
+#!/bin/sh
+# ShellXray Non-Blocking UCI Firewall Include for Xiaomi MiWiFi / OpenWrt 18.06-21.02
+# IMPORTANT: Must return immediately (exit 0) so fw3 reload / boot never blocks!
+
+DATA_DIR="/data/ShellXray"
+TMP_DIR="/tmp/ShellXray"
+
+# Bail out cleanly (no-op) if binary does not exist
+[ -x "$DATA_DIR/shellxray" ] || exit 0
+
+(
+    # On initial cold boot, wait asynchronously until br-lan IPv4 is ready
+    for _ in 1 2 3 4 5 6; do
+        ip -4 addr show br-lan 2>/dev/null | grep -q "inet " && break
+        sleep 3
+    done
+
+    mkdir -p "$TMP_DIR"
+
+    # Keep single-instance 3s Fail-Open watchdog daemon alive (<=6s recovery on xray crash/OOM)
+    if [ -x "$DATA_DIR/scripts/watchdog.sh" ]; then
+        SHELLXRAY_DATA_DIR="$DATA_DIR" SHELLXRAY_TMP_DIR="$TMP_DIR" "$DATA_DIR/scripts/watchdog.sh" daemon >/dev/null 2>&1 &
+    fi
+
+    if ! pidof shellxray >/dev/null 2>&1; then
+        # Extract compressed xray-core / geo assets into RAM disk /tmp if stored on /data
+        if [ ! -x "$TMP_DIR/xray" ] && [ -f "$DATA_DIR/xray.xz" ]; then
+            xz -dc "$DATA_DIR/xray.xz" > "$TMP_DIR/xray.part" && chmod +x "$TMP_DIR/xray.part" && mv -f "$TMP_DIR/xray.part" "$TMP_DIR/xray"
+        fi
+        for geo in geoip.dat geosite.dat; do
+            if [ ! -f "$TMP_DIR/$geo" ] && [ -f "$DATA_DIR/${geo}.xz" ]; then
+                xz -dc "$DATA_DIR/${geo}.xz" > "$TMP_DIR/${geo}.part" && mv -f "$TMP_DIR/${geo}.part" "$TMP_DIR/$geo"
+            fi
+        done
+
+        "$DATA_DIR/shellxray" \
+            --lan-iface br-lan \
+            --data-dir "$DATA_DIR" \
+            --tmp-dir "$TMP_DIR" >/dev/null 2>&1 &
+    fi
+) >/dev/null 2>&1 &
+
+exit 0

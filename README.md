@@ -36,23 +36,23 @@ ssh -o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedAlgorithms=+ssh-rsa root@192.
 ---
 
 ### 2. 方式 A：在线一键安装 / 无损升级（推荐）
-在路由器 SSH 中执行一行命令即可自动识别架构、从 [GitHub Releases](https://github.com/menghuanbeicheng/ShellXray/releases) 下载完整压缩包、校验并注册开机自启：
+在路由器 SSH 中执行一行命令即可自动识别架构、从 [GitHub Releases](https://github.com/huanshenweb/ShellXray/releases) 下载完整压缩包、校验并注册开机自启：
 
 **如果路由器当前可直连 GitHub：**
 ```sh
-sh -c "$(curl -fsSL https://raw.githubusercontent.com/menghuanbeicheng/ShellXray/main/scripts/onekey_install.sh)"
+sh -c "$(curl -fsSL https://raw.githubusercontent.com/huanshenweb/ShellXray/main/scripts/onekey_install.sh)"
 ```
 
 **如果路由器处于国内纯直连环境（使用 GitHub 加速镜像前缀 `GH_PROXY`）：**
 ```sh
 GH_PROXY="https://ghfast.top/"
-sh -c "$(curl -fsSL ${GH_PROXY}https://raw.githubusercontent.com/menghuanbeicheng/ShellXray/main/scripts/onekey_install.sh)"
+sh -c "$(curl -fsSL ${GH_PROXY}https://raw.githubusercontent.com/huanshenweb/ShellXray/main/scripts/onekey_install.sh)"
 ```
 
 **如果你之前装过 `ShellCrash` 且想在安装时一键彻底卸载它（释放约 `21 MB` `/data` 闪存空间，自动保护固化 SSH 密钥）：**
 ```sh
 GH_PROXY="https://ghfast.top/"
-curl -fsSL "${GH_PROXY}https://raw.githubusercontent.com/menghuanbeicheng/ShellXray/main/scripts/onekey_install.sh" -o /tmp/onekey_install.sh
+curl -fsSL "${GH_PROXY}https://raw.githubusercontent.com/huanshenweb/ShellXray/main/scripts/onekey_install.sh" -o /tmp/onekey_install.sh
 GH_PROXY="$GH_PROXY" sh /tmp/onekey_install.sh --purge-shellcrash
 ```
 

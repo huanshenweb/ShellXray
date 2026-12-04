@@ -3,8 +3,8 @@
 #
 # 用法示例：
 #   1. 在线一键安装 (默认从 GitHub Release 拉取最新完整包，国内可加 GH_PROXY 镜像前缀)：
-#      sh -c "$(curl -fsSL https://raw.githubusercontent.com/menghuanbeicheng/ShellXray/main/scripts/onekey_install.sh)"
-#      GH_PROXY="https://ghfast.top/" sh -c "$(curl -fsSL ${GH_PROXY}https://raw.githubusercontent.com/menghuanbeicheng/ShellXray/main/scripts/onekey_install.sh)"
+#      sh -c "$(curl -fsSL https://raw.githubusercontent.com/huanshenweb/ShellXray/main/scripts/onekey_install.sh)"
+#      GH_PROXY="https://ghfast.top/" sh -c "$(curl -fsSL ${GH_PROXY}https://raw.githubusercontent.com/huanshenweb/ShellXray/main/scripts/onekey_install.sh)"
 #
 #   2. 离线本地包一键安装 (电脑先把完整包 scp 到 /tmp 后执行)：
 #      sh /tmp/onekey_install.sh --file /tmp/shellxray-xiaomi-arm64-full.tar.gz
@@ -17,7 +17,7 @@ set -e
 DATA_DIR="/data/ShellXray"
 TMP_DIR="/tmp/ShellXray"
 STAGE_DIR="/tmp/shellxray_stage_$$"
-REPO="${REPO:-menghuanbeicheng/ShellXray}"
+REPO="${REPO:-huanshenweb/ShellXray}"
 VERSION="${VERSION:-latest}"
 GH_PROXY="${GH_PROXY:-}"
 LOCAL_FILE=""

@@ -9,6 +9,7 @@ TMP_DIR="/tmp/ShellXray"
 [ -x "$DATA_DIR/shellxray" ] || exit 0
 
 (
+    trap '' HUP INT TERM
     # On initial cold boot, wait asynchronously until br-lan IPv4 is ready
     for _ in 1 2 3 4 5 6; do
         ip -4 addr show br-lan 2>/dev/null | grep -q "inet " && break
@@ -16,6 +17,19 @@ TMP_DIR="/tmp/ShellXray"
     done
 
     mkdir -p "$TMP_DIR"
+
+    # Prevent concurrent cold-boot xz extraction if cron/fw3 fires while still extracting
+    if command -v flock >/dev/null 2>&1; then
+        exec 9>"$TMP_DIR/include.lock"
+        flock -n 9 || exit 0
+    fi
+
+    # Preserve persistent Dropbear SSH host key on Xiaomi ramfs /etc across reboots
+    if [ ! -s /etc/dropbear/dropbear_rsa_host_key ] && [ -s /data/etc/dropbear_rsa_host_key ]; then
+        mkdir -p /etc/dropbear
+        cp -f /data/etc/dropbear_rsa_host_key /etc/dropbear/dropbear_rsa_host_key
+        chmod 600 /etc/dropbear/dropbear_rsa_host_key
+    fi
 
     # Keep single-instance 3s Fail-Open watchdog daemon alive (<=6s recovery on xray crash/OOM)
     if [ -x "$DATA_DIR/scripts/watchdog.sh" ]; then
@@ -36,8 +50,8 @@ TMP_DIR="/tmp/ShellXray"
         "$DATA_DIR/shellxray" \
             --lan-iface br-lan \
             --data-dir "$DATA_DIR" \
-            --tmp-dir "$TMP_DIR" >/dev/null 2>&1 &
+            --tmp-dir "$TMP_DIR" </dev/null >/dev/null 2>&1 &
     fi
-) >/dev/null 2>&1 &
+) </dev/null >/dev/null 2>&1 &
 
 exit 0

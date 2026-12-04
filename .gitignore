@@ -8,8 +8,9 @@ frontend/dist/
 # Compiled release binaries
 dist/
 
-# Docker local binary cache
+# Docker local binary cache & router migration backups
 docker/cache/
+backup_shellcrash/
 
 # Logs and local env files
 *.log

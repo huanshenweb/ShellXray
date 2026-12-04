@@ -718,7 +718,7 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.routing_mode = RoutingMode::GfwList;
         let mut node = parse_single_uri(
-            "hy2://pw@riben001.157785.xyz:36784?sni=riben001.157785.xyz#jp",
+            "hy2://pw@node01.example.com:8443?sni=node01.example.com#jp",
             None,
         )
         .unwrap();
@@ -730,7 +730,7 @@ mod tests {
         let servers = rt["dns"]["servers"].as_array().unwrap();
         assert_eq!(
             servers[0]["domains"][0],
-            json!("full:riben001.157785.xyz")
+            json!("full:node01.example.com")
         );
         assert_eq!(
             servers[0]["address"],

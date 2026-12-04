@@ -1,0 +1,161 @@
+name: Build & Release ShellXray
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      xray_version:
+        description: "捆绑的官方 Xray-core 版本 (填 latest 或如 v26.11.9)"
+        required: false
+        default: "latest"
+        type: string
+      release_tag:
+        description: "可选：直接创建/更新指定 GitHub Release 标签 (如 v0.1.0，留空则仅上传构建产物)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build Static Binaries & Xiaomi Bundles
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Rust toolchain (musl targets)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl,x86_64-unknown-linux-musl
+
+      - name: Setup Zig & cargo-zigbuild
+        uses: mlugg/setup-zig@v1
+        with:
+          version: 0.13.0
+
+      - name: Install cargo-zigbuild
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+
+      - name: Cache Cargo registry & build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend
+
+      - name: Build Vue 3 Frontend (gzip pre-compressed)
+        working-directory: frontend
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+          npm run build
+
+      - name: Run Backend Unit Tests
+        working-directory: backend
+        run: cargo test --quiet
+
+      - name: Cross-compile static musl binaries (arm64 & amd64)
+        working-directory: backend
+        run: |
+          cargo zigbuild --release --target aarch64-unknown-linux-musl
+          cargo zigbuild --release --target x86_64-unknown-linux-musl
+          mkdir -p ../release-assets
+          cp target/aarch64-unknown-linux-musl/release/shellxray ../release-assets/shellxray-linux-arm64
+          cp target/x86_64-unknown-linux-musl/release/shellxray ../release-assets/shellxray-linux-amd64
+          chmod +x ../release-assets/shellxray-linux-*
+
+      - name: Package Xiaomi Router Ready-to-Install Bundles (CRC32 XZ)
+        env:
+          XRAY_VER_INPUT: ${{ inputs.xray_version || 'latest' }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y -qq xz-utils unzip jq
+
+          # Resolve upstream XTLS/Xray-core release version
+          if [ "$XRAY_VER_INPUT" = "latest" ] || [ -z "$XRAY_VER_INPUT" ]; then
+            XRAY_TAG=$(gh api repos/XTLS/Xray-core/releases/latest --jq .tag_name)
+          else
+            XRAY_TAG="$XRAY_VER_INPUT"
+          fi
+          echo "Bundling upstream XTLS/Xray-core: $XRAY_TAG"
+
+          # Normalize shell scripts to Unix LF
+          sed -i 's/\r$//' scripts/*.sh
+          chmod +x scripts/*.sh
+          cp scripts/onekey_install.sh release-assets/onekey_install.sh
+
+          package_bundle() {
+            local arch_label="$1"   # arm64 | amd64
+            local xray_zip="$2"     # Xray-linux-arm64-v8a.zip | Xray-linux-64.zip
+            local workdir
+            workdir=$(mktemp -d)
+
+            curl -fsSL --retry 3 -o "$workdir/xray.zip" \
+              "https://github.com/XTLS/Xray-core/releases/download/${XRAY_TAG}/${xray_zip}"
+            unzip -q "$workdir/xray.zip" -d "$workdir/xray-raw"
+
+            mkdir -p "$workdir/pkg/scripts"
+            cp "release-assets/shellxray-linux-${arch_label}" "$workdir/pkg/shellxray"
+            chmod +x "$workdir/pkg/shellxray"
+            cp scripts/*.sh "$workdir/pkg/scripts/"
+            chmod +x "$workdir/pkg/scripts/"*.sh
+
+            # IMPORTANT: Xiaomi BusyBox v1.25 `xz -dc` requires `--check=crc32` (default crc64 fails on BusyBox!)
+            xz -c --check=crc32 -6 "$workdir/xray-raw/xray" > "$workdir/pkg/xray.xz"
+            xz -c --check=crc32 -6 "$workdir/xray-raw/geoip.dat" > "$workdir/pkg/geoip.dat.xz"
+            xz -c --check=crc32 -6 "$workdir/xray-raw/geosite.dat" > "$workdir/pkg/geosite.dat.xz"
+            echo "${XRAY_TAG}" > "$workdir/pkg/XRAY_VERSION"
+
+            tar -czf "release-assets/shellxray-xiaomi-${arch_label}-full.tar.gz" -C "$workdir/pkg" .
+            rm -rf "$workdir"
+          }
+
+          package_bundle "arm64" "Xray-linux-arm64-v8a.zip"
+          package_bundle "amd64" "Xray-linux-64.zip"
+
+          (
+            cd release-assets
+            sha256sum shellxray-linux-* shellxray-xiaomi-*-full.tar.gz onekey_install.sh > SHA256SUMS.txt
+            ls -lh
+            cat SHA256SUMS.txt
+          )
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: shellxray-release-assets
+          path: release-assets/*
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_tag != '' && inputs.release_tag || github.ref_name }}
+          generate_release_notes: true
+          files: |
+            release-assets/shellxray-xiaomi-arm64-full.tar.gz
+            release-assets/shellxray-xiaomi-amd64-full.tar.gz
+            release-assets/shellxray-linux-arm64
+            release-assets/shellxray-linux-amd64
+            release-assets/onekey_install.sh
+            release-assets/SHA256SUMS.txt

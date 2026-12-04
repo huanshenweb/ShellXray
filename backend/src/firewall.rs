@@ -997,10 +997,10 @@ mod tests {
     #[test]
     fn upstream_endpoints_split_ips_and_domains_without_duplicates() {
         let mut cfg = AppConfig::default();
-        let mut n1 = parse_single_uri("vless://u@3.112.191.151:443?security=tls#ip-node", None).unwrap();
+        let mut n1 = parse_single_uri("vless://u@203.0.113.10:443?security=tls#ip-node", None).unwrap();
         n1.id = "n1".to_string();
         let mut n2 =
-            parse_single_uri("hy2://pw@riben001.157785.xyz:36784?sni=riben001.157785.xyz#dom-node", None)
+            parse_single_uri("hy2://pw@node01.example.com:8443?sni=node01.example.com#dom-node", None)
                 .unwrap();
         n2.id = "n2".to_string();
 
@@ -1014,20 +1014,20 @@ mod tests {
         cfg.nodes = vec![n1, n2];
 
         let (ips, doms) = collect_upstream_endpoints(&cfg);
-        assert_eq!(ips, vec!["3.112.191.151".to_string()]);
-        assert_eq!(doms, vec!["riben001.157785.xyz".to_string()]);
+        assert_eq!(ips, vec!["203.0.113.10".to_string()]);
+        assert_eq!(doms, vec!["node01.example.com".to_string()]);
     }
 
     #[test]
     fn dnsmasq_conf_sets_no_resolv_and_bootstraps_node_domains() {
         let cfg = AppConfig::default();
-        let doms = vec!["riben001.157785.xyz".to_string()];
+        let doms = vec!["node01.example.com".to_string()];
         let wan = vec!["192.168.1.1".to_string(), "223.5.5.5".to_string()];
         let conf = build_dnsmasq_conf(&cfg, &doms, &wan);
         assert!(conf.contains("\nno-resolv\n"));
         assert!(conf.contains("\nserver=127.0.0.1#1053\n"));
-        assert!(conf.contains("\nserver=/riben001.157785.xyz/192.168.1.1\n"));
-        assert!(conf.contains("\nserver=/riben001.157785.xyz/223.5.5.5\n"));
+        assert!(conf.contains("\nserver=/node01.example.com/192.168.1.1\n"));
+        assert!(conf.contains("\nserver=/node01.example.com/223.5.5.5\n"));
         // Must NOT use `address=/miwifi.com/...` which would hijack api.miwifi.com!
         assert!(!conf.contains("address=/miwifi.com/"));
         assert!(conf.contains("\nserver=/miwifi.com/192.168.1.1\n"));
@@ -1058,8 +1058,8 @@ mod tests {
 
     #[test]
     fn domain_safety_rejects_injections_and_ips() {
-        assert!(is_safe_dns_domain("riben001.157785.xyz"));
-        assert!(!is_safe_dns_domain("riben001.157785.xyz\naddress=/#/1.2.3.4"));
+        assert!(is_safe_dns_domain("node01.example.com"));
+        assert!(!is_safe_dns_domain("node01.example.com\naddress=/#/1.2.3.4"));
         assert!(!is_safe_dns_domain("-bad.com"));
         assert!(!is_safe_dns_domain("localhost"));
     }

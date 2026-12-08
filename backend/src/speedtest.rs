@@ -118,8 +118,11 @@ impl ProcessManager {
             return Err(SpeedtestStartError::Other("没有可测试的节点".into()));
         }
 
-        // 真延迟依赖 Xray 核心：先确认它真的能运行，免得所有节点都被静默判成失败
-        if opts.mode == SpeedtestMode::Real {
+        // 真延迟：非 SS-Veil 节点依赖 Xray 核心；纯 SS-Veil 节点由内置原生引擎直接完成真连接测速
+        let needs_xray = nodes
+            .iter()
+            .any(|n| !n.is_ssveil() || n.raw_outbound.is_some());
+        if opts.mode == SpeedtestMode::Real && needs_xray {
             let bin = self.xray_bin_path();
             let runnable = Command::new(&bin)
                 .arg("version")
@@ -466,10 +469,19 @@ async fn run_real_mode(
         return;
     }
 
-    // 阶段 2：真连接，分批
+    // 阶段 2：真连接，分批（SS-Veil 节点直接走内置原生拟态引擎测速，省去额外 Xray 子进程内存开销）
     let participated = candidates.len();
+    let (veil_candidates, xray_candidates): (Vec<ProxyNode>, Vec<ProxyNode>) = candidates
+        .into_iter()
+        .partition(|n| n.is_ssveil() && n.raw_outbound.is_none());
+
     let mut retry: Vec<(ProxyNode, String)> = Vec::new();
-    for chunk in candidates.chunks(BATCH_SIZE) {
+    if !veil_candidates.is_empty() {
+        retry.extend(
+            run_veil_real_batch(pm, veil_candidates, opts, opts.concurrency, false, &cancel).await,
+        );
+    }
+    for chunk in xray_candidates.chunks(BATCH_SIZE) {
         if *cancel.borrow() {
             return;
         }
@@ -501,7 +513,13 @@ async fn run_real_mode(
     )
     .await;
     let retry_nodes: Vec<ProxyNode> = retry.into_iter().map(|(n, _)| n).collect();
-    for chunk in retry_nodes.chunks(BATCH_SIZE) {
+    let (retry_veil, retry_xray): (Vec<ProxyNode>, Vec<ProxyNode>) = retry_nodes
+        .into_iter()
+        .partition(|n| n.is_ssveil() && n.raw_outbound.is_none());
+    if !retry_veil.is_empty() && !*cancel.borrow() {
+        let _ = run_veil_real_batch(pm, retry_veil, opts, retry_conc, true, &cancel).await;
+    }
+    for chunk in retry_xray.chunks(BATCH_SIZE) {
         if *cancel.borrow() {
             return;
         }
@@ -568,6 +586,85 @@ enum ProbeRaw {
 enum ReadyErr {
     Cancelled,
     Failed(String),
+}
+
+/// 原生 `SS-Veil` 节点真连接延迟测速：直接在进程内拉起轻量临时混合桥并发起两次 HTTP(S) 预热取最小 RTT
+async fn run_veil_real_batch(
+    pm: &Arc<ProcessManager>,
+    nodes: Vec<ProxyNode>,
+    opts: &SpeedtestOptions,
+    concurrency: usize,
+    finalize: bool,
+    cancel: &watch::Receiver<bool>,
+) -> Vec<(ProxyNode, String)> {
+    let mut retry_nodes = Vec::new();
+    let sem = Arc::new(Semaphore::new(concurrency.max(1)));
+    let mut set: JoinSet<(ProxyNode, Result<i64, (String, bool)>)> = JoinSet::new();
+
+    for node in nodes {
+        let sem = Arc::clone(&sem);
+        let cancel = cancel.clone();
+        let url = opts.url.clone();
+        let timeout = opts.timeout;
+        set.spawn(async move {
+            let _permit = sem.acquire_owned().await;
+            if *cancel.borrow() {
+                return (node, Err((String::new(), false)));
+            }
+            let pool = match crate::ssveil::client::VeilClientPool::new(
+                node.to_veil_client_config(Some(255), 1, 2),
+            ) {
+                Ok(p) => p,
+                Err(e) => return (node, Err((format!("SS-Veil 配置无效: {e}"), false))),
+            };
+            let (bridge_addr, stop_tx) = match pool
+                .spawn_local_mixed_bridge("127.0.0.1:0".parse().unwrap())
+                .await
+            {
+                Ok(b) => b,
+                Err(e) => return (node, Err((e, true))),
+            };
+
+            let raw = probe_via_proxy(bridge_addr.port(), &url, timeout, cancel).await;
+            let _ = stop_tx.send(());
+            match raw {
+                ProbeRaw::Ok(ms) => (node, Ok(ms)),
+                ProbeRaw::Cancelled => (node, Err((String::new(), false))),
+                other => {
+                    if let Some(detail) = pool.last_diagnostic_error() {
+                        let non_retry = detail.contains("密钥") || detail.contains("证书");
+                        (node, Err((detail, !non_retry)))
+                    } else {
+                        let reason = match other {
+                            ProbeRaw::Timeout => {
+                                "请求超时: 节点无响应、SNI 被阻断或系统时间相差超过 90 秒".to_string()
+                            }
+                            ProbeRaw::HttpStatus(c) => format!("代理返回 HTTP {c}"),
+                            ProbeRaw::Err(e) => format!("连接失败: {e}"),
+                            _ => "未知错误".to_string(),
+                        };
+                        (node, Err((reason, true)))
+                    }
+                }
+            }
+        });
+    }
+
+    while let Some(joined) = set.join_next().await {
+        let Ok((node, res)) = joined else { continue };
+        match res {
+            Ok(ms) => pm.record_delay(&node.id, ms, None).await,
+            Err((reason, _)) if reason.is_empty() => {}
+            Err((reason, retryable)) => {
+                if retryable && !finalize {
+                    retry_nodes.push((node, reason));
+                } else {
+                    pm.record_delay(&node.id, -1, Some(reason)).await;
+                }
+            }
+        }
+    }
+    retry_nodes
 }
 
 /// 启动一个临时 Xray 承载 `batch` 内所有节点并完成测速。

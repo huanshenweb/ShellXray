@@ -133,6 +133,9 @@ fn parse_json_import(val: Value, sub_id: Option<&str>) -> ImportResult {
             xhttp_extra: None,
             obfs: String::new(),
             obfs_password: String::new(),
+            ssv_mode: String::new(),
+            ssv_shaping: String::new(),
+            ssv_crypto: String::new(),
             fragment: false,
             raw_uri: None,
             raw_outbound: Some(item),
@@ -182,6 +185,8 @@ pub fn parse_single_uri(uri: &str, sub_id: Option<&str>) -> Result<ProxyNode, St
         parse_vless_or_trojan(uri, "trojan", sub_id)
     } else if lower.starts_with("vmess://") {
         parse_vmess(uri, sub_id)
+    } else if lower.starts_with("ssv://") || lower.starts_with("ssveil://") {
+        parse_ssveil(uri, sub_id)
     } else if lower.starts_with("ss://") {
         parse_shadowsocks(uri, sub_id)
     } else if lower.starts_with("hysteria2://") || lower.starts_with("hy2://") {
@@ -312,6 +317,9 @@ fn parse_vless_or_trojan(
         xhttp_extra,
         obfs: String::new(),
         obfs_password: String::new(),
+        ssv_mode: String::new(),
+        ssv_shaping: String::new(),
+        ssv_crypto: String::new(),
         fragment: false,
         raw_uri: Some(uri.to_string()),
         raw_outbound: None,
@@ -407,6 +415,9 @@ fn parse_vmess(uri: &str, sub_id: Option<&str>) -> Result<ProxyNode, String> {
         xhttp_extra: None,
         obfs: String::new(),
         obfs_password: String::new(),
+        ssv_mode: String::new(),
+        ssv_shaping: String::new(),
+        ssv_crypto: String::new(),
         fragment: false,
         raw_uri: Some(uri.to_string()),
         raw_outbound: None,
@@ -500,6 +511,133 @@ fn parse_shadowsocks(uri: &str, sub_id: Option<&str>) -> Result<ProxyNode, Strin
         xhttp_extra: None,
         obfs: String::new(),
         obfs_password: String::new(),
+        ssv_mode: String::new(),
+        ssv_shaping: String::new(),
+        ssv_crypto: String::new(),
+        fragment: false,
+        raw_uri: Some(uri.to_string()),
+        raw_outbound: None,
+        extra: Map::new(),
+    })
+}
+
+fn parse_ssveil(uri: &str, sub_id: Option<&str>) -> Result<ProxyNode, String> {
+    let normalized = if uri.to_ascii_lowercase().starts_with("ssveil://") {
+        format!("ssv://{}", &uri[9..])
+    } else {
+        uri.to_string()
+    };
+    let parsed = Url::parse(&normalized).map_err(|e| format!("SS-Veil 链接解析失败: {e}"))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "SS-Veil 缺少服务器地址".to_string())?
+        .trim_matches(|c| c == '[' || c == ']')
+        .to_string();
+    let port = parsed.port().unwrap_or(443);
+
+    let raw_user = match parsed.password() {
+        Some(pw) => format!("{}:{pw}", parsed.username()),
+        None => urlencoding::decode(parsed.username())
+            .map(|s| s.into_owned())
+            .unwrap_or_else(|_| parsed.username().to_string()),
+    };
+    if raw_user.trim().is_empty() {
+        return Err("SS-Veil 缺少 iPSK 预共享密钥".to_string());
+    }
+
+    let credential = if crate::ssveil::crypto::parse_credential_pair(&raw_user).is_ok() {
+        raw_user
+    } else if let Some(decoded) = decode_b64_flexible(&raw_user) {
+        if crate::ssveil::crypto::parse_credential_pair(&decoded).is_ok() {
+            decoded
+        } else {
+            return Err("SS-Veil 密钥解码后格式无效（需 32 字节 Base64 iPSK 或 iPSK:uPSK）".to_string());
+        }
+    } else {
+        return Err("SS-Veil 密钥格式无效（需 32 字节 Base64 iPSK 或 iPSK:uPSK）".to_string());
+    };
+
+    let q: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+    let remark = parsed
+        .fragment()
+        .and_then(|f| urlencoding::decode(f).ok().map(|s| s.into_owned()))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("ssv-{host}:{port}"));
+
+    let sni = q.get("sni").cloned().unwrap_or_default();
+    let mode = q
+        .get("mode")
+        .map(|m| m.trim().to_ascii_lowercase())
+        .filter(|m| matches!(m.as_str(), "web" | "shadow" | "cdn"))
+        .unwrap_or_else(|| {
+            if !sni.is_empty() && !sni.eq_ignore_ascii_case(&host) {
+                "shadow".to_string()
+            } else {
+                "web".to_string()
+            }
+        });
+    let fp = q
+        .get("fp")
+        .cloned()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "chrome".to_string());
+    let alpn = q
+        .get("alpn")
+        .cloned()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            if mode == "web" {
+                "h2,h3".to_string()
+            } else {
+                "h2".to_string()
+            }
+        });
+    let shaping = q
+        .get("shaping")
+        .or_else(|| q.get("profile"))
+        .cloned()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "balanced".to_string());
+    let crypto = q.get("crypto").cloned().unwrap_or_default();
+
+    Ok(ProxyNode {
+        id: Uuid::new_v4().to_string(),
+        sub_id: sub_id.map(|s| s.to_string()),
+        name: remark,
+        protocol: "ssveil".to_string(),
+        address: host,
+        port,
+        credential,
+        cipher: String::new(),
+        flow: String::new(),
+        vless_encryption: String::new(),
+        network: "tcp".to_string(),
+        security: "tls".to_string(),
+        sni,
+        fingerprint: fp,
+        alpn,
+        allow_insecure: false,
+        tls_pcs: q
+            .get("pcs")
+            .or_else(|| q.get("pin"))
+            .cloned()
+            .unwrap_or_default(),
+        tls_vcn: q.get("vcn").cloned().unwrap_or_default(),
+        tls_ech: q.get("ech").cloned().unwrap_or_default(),
+        reality_pbk: String::new(),
+        reality_sid: String::new(),
+        reality_spx: String::new(),
+        reality_pqv: String::new(),
+        host: String::new(),
+        path: String::new(),
+        service_name: String::new(),
+        xhttp_mode: String::new(),
+        xhttp_extra: None,
+        obfs: String::new(),
+        obfs_password: String::new(),
+        ssv_mode: mode,
+        ssv_shaping: shaping,
+        ssv_crypto: crypto,
         fragment: false,
         raw_uri: Some(uri.to_string()),
         raw_outbound: None,
@@ -571,6 +709,9 @@ fn parse_hysteria2(uri: &str, sub_id: Option<&str>) -> Result<ProxyNode, String>
         xhttp_extra: None,
         obfs: q.get("obfs").cloned().unwrap_or_default(),
         obfs_password: q.get("obfs-password").cloned().unwrap_or_default(),
+        ssv_mode: String::new(),
+        ssv_shaping: String::new(),
+        ssv_crypto: String::new(),
         fragment: false,
         raw_uri: Some(uri.to_string()),
         raw_outbound: None,
@@ -667,6 +808,49 @@ pub fn export_share_link(n: &ProxyNode) -> String {
         "shadowsocks" => {
             let b64 = URL_SAFE_NO_PAD.encode(format!("{}:{}", n.cipher, n.credential));
             format!("ss://{b64}@{addr}:{}#{name_enc}", n.port)
+        }
+        "ssveil" => {
+            let user_b64 = URL_SAFE_NO_PAD.encode(n.credential.trim());
+            let mode = n.effective_ssv_mode();
+            let mut params = vec![format!("mode={mode}")];
+            if !n.sni.trim().is_empty() {
+                params.push(format!("sni={}", urlencoding::encode(n.sni.trim())));
+            }
+            let fp = if n.fingerprint.trim().is_empty() {
+                "chrome"
+            } else {
+                n.fingerprint.trim()
+            };
+            params.push(format!("fp={}", urlencoding::encode(fp)));
+            let alpn = if n.alpn.trim().is_empty() {
+                if mode == "web" { "h2,h3" } else { "h2" }
+            } else {
+                n.alpn.trim()
+            };
+            params.push(format!("alpn={}", urlencoding::encode(alpn)));
+            let shaping = if n.ssv_shaping.trim().is_empty() {
+                "balanced"
+            } else {
+                n.ssv_shaping.trim()
+            };
+            params.push(format!("shaping={}", urlencoding::encode(shaping)));
+            if !n.ssv_crypto.trim().is_empty() {
+                params.push(format!("crypto={}", urlencoding::encode(n.ssv_crypto.trim())));
+            }
+            if !n.tls_pcs.trim().is_empty() {
+                params.push(format!("pcs={}", urlencoding::encode(n.tls_pcs.trim())));
+            }
+            if !n.tls_vcn.trim().is_empty() {
+                params.push(format!("vcn={}", urlencoding::encode(n.tls_vcn.trim())));
+            }
+            if !n.tls_ech.trim().is_empty() {
+                params.push(format!("ech={}", urlencoding::encode(n.tls_ech.trim())));
+            }
+            format!(
+                "ssv://{user_b64}@{addr}:{}/?{}#{name_enc}",
+                n.port,
+                params.join("&")
+            )
         }
         "vmess" => {
             let obj = serde_json::json!({
@@ -784,5 +968,28 @@ ssr://unsupported_legacy_link
         assert_eq!(res.imported[1].protocol, "shadowsocks");
         assert_eq!(res.imported[1].cipher, "aes-256-gcm");
         assert_eq!(res.imported[2].protocol, "hysteria2");
+    }
+
+    #[test]
+    fn test_ssveil_uri_parse_and_export_roundtrip() {
+        let key = crate::ssveil::crypto::generate_psk_base64();
+        let user_b64 = URL_SAFE_NO_PAD.encode(&key);
+        let uri = format!(
+            "ssv://{user_b64}@203.0.113.88:9443/?mode=shadow&sni=www.microsoft.com&fp=chrome&alpn=h2&shaping=balanced#TW-Veil-Shadow"
+        );
+        let mut node = parse_single_uri(&uri, None).expect("ssv:// 解析必须成功");
+        assert_eq!(node.protocol, "ssveil");
+        assert_eq!(node.address, "203.0.113.88");
+        assert_eq!(node.port, 9443);
+        assert_eq!(node.credential, key);
+        assert_eq!(node.ssv_mode, "shadow");
+        assert_eq!(node.sni, "www.microsoft.com");
+
+        node.raw_uri = None;
+        let exported = export_share_link(&node);
+        let reparsed = parse_single_uri(&exported, None).expect("导出的 ssv:// 再次解析必须成功");
+        assert_eq!(reparsed.credential, key);
+        assert_eq!(reparsed.ssv_mode, "shadow");
+        assert_eq!(reparsed.sni, "www.microsoft.com");
     }
 }

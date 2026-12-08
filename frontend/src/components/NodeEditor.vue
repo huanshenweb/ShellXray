@@ -10,11 +10,27 @@ import Modal from './Modal.vue'
 import Toggle from './Toggle.vue'
 
 const PROTOCOLS = [
+  { value: 'ssveil', label: 'SS-Veil（影幕抗检测协议）' },
   { value: 'vless', label: 'VLESS' },
   { value: 'vmess', label: 'VMess' },
   { value: 'trojan', label: 'Trojan' },
   { value: 'shadowsocks', label: 'Shadowsocks' },
   { value: 'hysteria2', label: 'Hysteria2' },
+]
+const SSV_MODES = [
+  { v: 'shadow', l: '无域名借站模式（Mode B · 裸 IP 免域名免证书）' },
+  { v: 'web', l: '自有域名真站模式（Mode A · 支持 H2+H3 双栈）' },
+  { v: 'cdn', l: '七层 CDN 中转模式（自动开启内层 BLAKE3-AEAD）' },
+]
+const SSV_SHAPINGS = [
+  { v: 'balanced', l: '三阶段均衡（消除 TLS-in-TLS 指纹 + 稳态满速）' },
+  { v: 'stealth', l: '高强拟态掩护（增强分片抖动与 CHAFF 掩护帧）' },
+  { v: 'lowlat', l: '低延迟优先（0ms 零缓冲等待，适合竞技游戏）' },
+]
+const SSV_ALPNS = [
+  { v: 'h2', l: 'H2-TCP（TLS 1.3 单栈高兼容）' },
+  { v: 'h2,h3', l: 'H2-TCP + H3-QUIC（双栈竞速与自动熔断）' },
+  { v: 'h3', l: '仅 H3-QUIC（原生 UDP Datagram）' },
 ]
 const NETWORKS = ['tcp', 'ws', 'grpc', 'xhttp', 'httpupgrade']
 const FINGERPRINTS = ['chrome', 'firefox', 'safari', 'ios', 'android', 'edge', '360', 'qq', 'random', 'randomized']
@@ -64,6 +80,9 @@ interface Form {
   xhttpExtra: string
   obfs: string
   obfs_password: string
+  ssv_mode: string
+  ssv_shaping: string
+  ssv_crypto: string
   fragment: boolean
   rawText: string
 }
@@ -98,6 +117,9 @@ function blank(): Form {
     xhttpExtra: '',
     obfs: '',
     obfs_password: '',
+    ssv_mode: 'shadow',
+    ssv_shaping: 'balanced',
+    ssv_crypto: '',
     fragment: false,
     rawText: '',
   }
@@ -133,6 +155,9 @@ function fromNode(n: ProxyNode): Form {
     xhttpExtra: n.xhttp_extra ? JSON.stringify(n.xhttp_extra, null, 2) : '',
     obfs: n.obfs || '',
     obfs_password: n.obfs_password || '',
+    ssv_mode: n.ssv_mode || (n.sni && n.sni !== n.address ? 'shadow' : 'web'),
+    ssv_shaping: n.ssv_shaping || 'balanced',
+    ssv_crypto: n.ssv_crypto || '',
     fragment: !!n.fragment,
     rawText: n.raw_outbound ? JSON.stringify(n.raw_outbound, null, 2) : '',
   }
@@ -148,12 +173,13 @@ const certInfo = ref<CertInfo | null>(null)
 const hasRaw = computed(() => !!editor.node?.raw_outbound)
 const isEdit = computed(() => !!editor.node)
 const isHy2 = computed(() => form.protocol === 'hysteria2')
+const isSsv = computed(() => form.protocol === 'ssveil')
 const isSS = computed(() => form.protocol === 'shadowsocks')
 const isVless = computed(() => form.protocol === 'vless')
 const isVmess = computed(() => form.protocol === 'vmess')
-const tlsLike = computed(() => isHy2.value || form.security === 'tls')
-const realityLike = computed(() => !isHy2.value && form.security === 'reality')
-const fragmentOk = computed(() => !isHy2.value && (form.security === 'tls' || form.security === 'reality'))
+const tlsLike = computed(() => !isSsv.value && (isHy2.value || form.security === 'tls'))
+const realityLike = computed(() => !isSsv.value && !isHy2.value && form.security === 'reality')
+const fragmentOk = computed(() => !isSsv.value && !isHy2.value && (form.security === 'tls' || form.security === 'reality'))
 
 const networkOptions = computed(() => (NETWORKS.includes(form.network) ? NETWORKS : [...NETWORKS, form.network]))
 const protocolOptions = computed(() =>
@@ -185,6 +211,14 @@ watch(
 function onProtocolChange() {
   // 切换协议时给出该协议的合理默认值(不动用户已经填好的通用字段)
   switch (form.protocol) {
+    case 'ssveil':
+      form.network = 'tcp'
+      form.security = 'tls'
+      if (!form.ssv_mode) form.ssv_mode = 'shadow'
+      if (!form.ssv_shaping) form.ssv_shaping = 'balanced'
+      if (!form.alpn) form.alpn = form.ssv_mode === 'web' ? 'h2,h3' : 'h2'
+      if (!form.fingerprint) form.fingerprint = 'chrome'
+      break
     case 'hysteria2':
       form.network = 'quic'
       form.security = 'tls'
@@ -207,8 +241,19 @@ function onProtocolChange() {
   }
 }
 
+function generateSsvKey() {
+  const bytes = new Uint8Array(32)
+  window.crypto.getRandomValues(bytes)
+  let bin = ''
+  for (const b of bytes) bin += String.fromCharCode(b)
+  form.credential = btoa(bin)
+  notify('已生成 32 字节高熵 Base64 密钥 (iPSK)')
+}
+
 function credLabel() {
   switch (form.protocol) {
+    case 'ssveil':
+      return '预共享对称密钥（32 字节 Base64 iPSK 或 iPSK:uPSK）'
     case 'vless':
     case 'vmess':
       return '用户 ID（UUID）'
@@ -243,7 +288,15 @@ const errors = computed<Record<string, string>>(() => {
   if (!form.address.trim()) e.address = '请填写服务器地址'
   const port = Number(form.port)
   if (!Number.isInteger(port) || port < 1 || port > 65535) e.port = '端口范围 1–65535'
-  if (!form.credential.trim()) e.credential = isHy2.value || form.protocol === 'trojan' || isSS.value ? '请填写密码' : '请填写用户 ID'
+  if (!form.credential.trim())
+    e.credential = isSsv.value
+      ? '请填写 32 字节 Base64 iPSK 密钥'
+      : isHy2.value || form.protocol === 'trojan' || isSS.value
+        ? '请填写密码'
+        : '请填写用户 ID'
+  if (isSsv.value && form.ssv_mode === 'shadow' && !form.sni.trim()) {
+    e.sni = '无域名借站模式(Mode B)必须填写借用源站 SNI 域名（如 www.microsoft.com）'
+  }
   if (realityLike.value) {
     if (!form.reality_pbk.trim()) e.reality_pbk = 'REALITY 需要服务器的 Public Key'
     const sid = form.reality_sid.trim()
@@ -265,15 +318,16 @@ function buildNode(): ProxyNode {
   const port = Number(f.port)
   const vless = f.protocol === 'vless'
   const hy2 = f.protocol === 'hysteria2'
-  const tls = hy2 || f.security === 'tls'
-  const reality = !hy2 && f.security === 'reality'
+  const ssv = f.protocol === 'ssveil'
+  const tls = ssv || hy2 || f.security === 'tls'
+  const reality = !ssv && !hy2 && f.security === 'reality'
   let raw_outbound = base?.raw_outbound ?? null
   if (hasRaw.value) {
     const r = parseJsonObject(f.rawText)
     raw_outbound = r.ok ? r.value : raw_outbound
   }
   let xhttp_extra: Record<string, unknown> | null = null
-  if (!hy2 && f.network === 'xhttp') {
+  if (!ssv && !hy2 && f.network === 'xhttp') {
     const r = parseJsonObject(f.xhttpExtra)
     xhttp_extra = r.ok ? r.value : null
   }
@@ -290,8 +344,8 @@ function buildNode(): ProxyNode {
     cipher: f.protocol === 'vmess' || f.protocol === 'shadowsocks' ? f.cipher : '',
     flow: vless ? f.flow : '',
     vless_encryption: vless ? f.vless_encryption.trim() || 'none' : '',
-    network: hy2 ? 'quic' : f.network,
-    security: hy2 ? 'tls' : f.security,
+    network: hy2 ? 'quic' : ssv ? 'tcp' : f.network,
+    security: hy2 || ssv ? 'tls' : f.security,
     sni: f.sni.trim(),
     fingerprint: f.fingerprint,
     alpn: tls ? f.alpn.trim() : '',
@@ -303,13 +357,16 @@ function buildNode(): ProxyNode {
     reality_sid: reality ? f.reality_sid.trim() : '',
     reality_spx: reality ? f.reality_spx.trim() : '',
     reality_pqv: reality ? f.reality_pqv.trim() : '',
-    host: hy2 ? '' : f.host.trim(),
-    path: hy2 ? '' : f.path.trim(),
-    service_name: !hy2 && f.network === 'grpc' ? f.service_name.trim() : '',
-    xhttp_mode: !hy2 && f.network === 'xhttp' ? f.xhttp_mode : '',
+    host: hy2 || ssv ? '' : f.host.trim(),
+    path: hy2 || ssv ? '' : f.path.trim(),
+    service_name: !hy2 && !ssv && f.network === 'grpc' ? f.service_name.trim() : '',
+    xhttp_mode: !hy2 && !ssv && f.network === 'xhttp' ? f.xhttp_mode : '',
     xhttp_extra,
     obfs: hy2 ? f.obfs.trim() : '',
     obfs_password: hy2 ? f.obfs_password : '',
+    ssv_mode: ssv ? f.ssv_mode || 'shadow' : '',
+    ssv_shaping: ssv ? f.ssv_shaping || 'balanced' : '',
+    ssv_crypto: ssv ? f.ssv_crypto.trim() : '',
     fragment: fragmentOk.value ? f.fragment : false,
     // 分享链接要按编辑后的参数重新生成，旧的原始链接不再准确
     raw_uri: null,
@@ -440,14 +497,20 @@ const sectionTitle = 'mb-3 text-[0.72rem] font-semibold tracking-wider text-fg-s
           <div class="grid gap-4 sm:grid-cols-2">
             <div class="sm:col-span-2">
               <label class="field-label" for="ne-cred">{{ credLabel() }}</label>
-              <input
-                id="ne-cred"
-                v-model="form.credential"
-                class="input font-mono"
-                :class="err('credential') ? '!border-bad' : ''"
-                autocomplete="off"
-                spellcheck="false"
-              />
+              <div class="flex gap-2">
+                <input
+                  id="ne-cred"
+                  v-model="form.credential"
+                  class="input font-mono"
+                  :class="err('credential') ? '!border-bad' : ''"
+                  :placeholder="isSsv ? '44 位 Base64 密钥，或点击右侧一键生成' : ''"
+                  autocomplete="off"
+                  spellcheck="false"
+                />
+                <button v-if="isSsv" type="button" class="btn shrink-0" @click="generateSsvKey">
+                  随机生成密钥
+                </button>
+              </div>
               <p v-if="err('credential')" class="field-hint !text-bad">{{ err('credential') }}</p>
             </div>
             <div v-if="isVless">
@@ -476,7 +539,65 @@ const sectionTitle = 'mb-3 text-[0.72rem] font-semibold tracking-wider text-fg-s
           </div>
         </section>
 
-        <section v-if="!isHy2">
+        <section v-if="isSsv">
+          <h3 :class="sectionTitle">SS-Veil 拟态与抗流量分析参数</h3>
+          <div class="grid gap-4 sm:grid-cols-2">
+            <div class="sm:col-span-2">
+              <label class="field-label" for="ne-ssv-mode">拟态部署模式</label>
+              <select
+                id="ne-ssv-mode"
+                v-model="form.ssv_mode"
+                class="input"
+                @change="form.alpn = form.ssv_mode === 'web' ? 'h2,h3' : 'h2'"
+              >
+                <option v-for="m in SSV_MODES" :key="m.v" :value="m.v">{{ m.l }}</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label" for="ne-ssv-sni">
+                {{ form.ssv_mode === 'shadow' ? '借用源站 SNI（必填）' : 'SNI 域名' }}
+              </label>
+              <input
+                id="ne-ssv-sni"
+                v-model="form.sni"
+                class="input font-mono"
+                :class="err('sni') ? '!border-bad' : ''"
+                :placeholder="form.ssv_mode === 'shadow' ? '如 www.microsoft.com' : '留空则使用服务器域名'"
+                spellcheck="false"
+              />
+              <p v-if="err('sni')" class="field-hint !text-bad">{{ err('sni') }}</p>
+            </div>
+            <div>
+              <label class="field-label" for="ne-ssv-fp">浏览器 uTLS 指纹</label>
+              <select id="ne-ssv-fp" v-model="form.fingerprint" class="input">
+                <option v-for="f in ['chrome', 'firefox', 'safari', 'random']" :key="f" :value="f">{{ f }}</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label" for="ne-ssv-alpn">承载传输引擎</label>
+              <select id="ne-ssv-alpn" v-model="form.alpn" class="input">
+                <option v-for="a in SSV_ALPNS" :key="a.v" :value="a.v">{{ a.l }}</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label" for="ne-ssv-shp">流量塑形策略</label>
+              <select id="ne-ssv-shp" v-model="form.ssv_shaping" class="input">
+                <option v-for="s in SSV_SHAPINGS" :key="s.v" :value="s.v">{{ s.l }}</option>
+              </select>
+            </div>
+            <div v-if="form.ssv_mode !== 'shadow'" class="sm:col-span-2">
+              <label class="field-label" for="ne-ssv-pcs">证书指纹固定 SHA256（可选，自签证书时填写）</label>
+              <div class="flex gap-2">
+                <input id="ne-ssv-pcs" v-model="form.tls_pcs" class="input font-mono" placeholder="权威 CA 证书留空即可" spellcheck="false" />
+                <button type="button" class="btn shrink-0" :disabled="fetching" @click="fetchCert">
+                  <Icon :name="fetching ? 'loader' : 'download'" :spin="fetching" /> 获取证书指纹
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section v-if="!isHy2 && !isSsv">
           <h3 :class="sectionTitle">传输</h3>
           <div class="grid gap-4 sm:grid-cols-2">
             <div>
@@ -526,7 +647,7 @@ const sectionTitle = 'mb-3 text-[0.72rem] font-semibold tracking-wider text-fg-s
           </div>
         </section>
 
-        <section v-if="!isHy2">
+        <section v-if="!isHy2 && !isSsv">
           <h3 :class="sectionTitle">安全</h3>
           <div class="grid gap-4 sm:grid-cols-2">
             <div>

@@ -1,7 +1,8 @@
 use crate::firewall::{scan_lan_devices, ApplyReport, FirewallEngine};
-use crate::models::{AppConfig, LogEntry, TrafficSnapshot};
+use crate::models::{AppConfig, DeviceAction, LogEntry, ProxyNode, TrafficSnapshot};
 use crate::speedtest::SpeedtestControl;
-use crate::xray_gen::generate_runtime_config;
+use crate::ssveil::client::VeilClientPool;
+use crate::xray_gen::generate_runtime_config_with_veil;
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -11,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::{broadcast, Mutex, RwLock};
+use tokio::sync::{broadcast, oneshot, Mutex, RwLock};
 
 const MAX_LOG_LINES: usize = 1000;
 /// 单行日志的字节上限：Xray 报错时偶尔会整段回显配置，1000 行 × 无限长会撑爆路由器内存
@@ -159,6 +160,8 @@ pub struct ProcessManager {
     pub tmp_dir: PathBuf,
     pub firewall: FirewallEngine,
     child: Mutex<Option<Child>>,
+    /// 随活动配置驻留进程内的原生 SS-Veil 客户端桥接器退出句柄
+    veil_bridges: Mutex<Vec<oneshot::Sender<()>>>,
     logs: RwLock<VecDeque<LogEntry>>,
     log_seq: AtomicU64,
     pub delays: RwLock<HashMap<String, i64>>,
@@ -208,6 +211,7 @@ impl ProcessManager {
             tmp_dir,
             firewall,
             child: Mutex::new(None),
+            veil_bridges: Mutex::new(Vec::new()),
             logs: RwLock::new(VecDeque::with_capacity(MAX_LOG_LINES)),
             log_seq: AtomicU64::new(1),
             delays: RwLock::new(HashMap::new()),
@@ -510,6 +514,7 @@ impl ProcessManager {
                 let _ = c.kill().await;
             }
         }
+        self.veil_bridges.lock().await.clear();
         *self.traffic.write().await = TrafficSnapshot::default();
         self.push_log("system", "已停止 Xray 核心并清理透明代理规则（已恢复直连）")
             .await;
@@ -522,10 +527,62 @@ impl ProcessManager {
         self.apply_and_start_locked(cfg).await
     }
 
-    /// 生成运行配置并预检，通过后原子替换为正式运行配置；返回正式配置的路径
-    async fn prepare_runtime_config(&self, cfg: &AppConfig) -> Result<PathBuf, String> {
+    /// 为当前配置中涉及的所有 `SS-Veil` 节点拉起进程内本地 `127.0.0.1:0` SOCKS5(TCP+UDP) 混合桥
+    async fn spawn_veil_bridges_for_cfg(
+        &self,
+        cfg: &AppConfig,
+        mac_to_ip: &HashMap<String, String>,
+    ) -> Result<(HashMap<String, u16>, Vec<oneshot::Sender<()>>), String> {
+        let mut needed: Vec<&ProxyNode> = Vec::new();
+        if let Some(aid) = &cfg.active_node_id {
+            if let Some(n) = cfg.nodes.iter().find(|n| &n.id == aid) {
+                if n.is_ssveil() && n.raw_outbound.is_none() {
+                    needed.push(n);
+                }
+            }
+        }
+        for dp in &cfg.device_policies {
+            if !dp.enabled {
+                continue;
+            }
+            if let DeviceAction::Node(nid) = &dp.action {
+                if mac_to_ip.contains_key(&dp.mac.to_lowercase()) {
+                    if let Some(n) = cfg.nodes.iter().find(|n| &n.id == nid) {
+                        if n.is_ssveil()
+                            && n.raw_outbound.is_none()
+                            && !needed.iter().any(|x| x.id == n.id)
+                        {
+                            needed.push(n);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut ports = HashMap::new();
+        let mut guards = Vec::new();
+        for node in needed {
+            let pool = VeilClientPool::new(node.to_veil_client_config(Some(255), 4, 8))
+                .map_err(|e| format!("初始化 SS-Veil 节点 [{}] 失败: {e}", node.name))?;
+            let (addr, stop_tx) = pool
+                .spawn_local_mixed_bridge("127.0.0.1:0".parse().unwrap())
+                .await
+                .map_err(|e| format!("绑定 SS-Veil 本地桥失败: {e}"))?;
+            ports.insert(node.id.clone(), addr.port());
+            guards.push(stop_tx);
+        }
+        Ok((ports, guards))
+    }
+
+    /// 生成运行配置并预检，通过后原子替换为正式运行配置；返回 `(正式配置路径, 新建的 SS-Veil 桥接器守护列表)`
+    async fn prepare_runtime_config(
+        &self,
+        cfg: &AppConfig,
+    ) -> Result<(PathBuf, Vec<oneshot::Sender<()>>), String> {
         let (_, mac_to_ip) = scan_lan_devices();
-        let runtime_json = generate_runtime_config(cfg, self.has_geo_assets(), &mac_to_ip)?;
+        let (veil_ports, veil_guards) = self.spawn_veil_bridges_for_cfg(cfg, &mac_to_ip).await?;
+        let runtime_json =
+            generate_runtime_config_with_veil(cfg, self.has_geo_assets(), &mac_to_ip, &veil_ports)?;
 
         let staging_path = self.tmp_dir.join("config.staging.json");
         let active_path = self.tmp_dir.join("config.running.json");
@@ -539,7 +596,7 @@ impl ProcessManager {
         tokio::fs::rename(&staging_path, &active_path)
             .await
             .map_err(|e| format!("替换运行配置失败: {e}"))?;
-        Ok(active_path)
+        Ok((active_path, veil_guards))
     }
 
     /// `apply_and_start` 的无锁版本：调用方必须已经持有 `op_lock`(后台自愈用)
@@ -554,7 +611,7 @@ impl ProcessManager {
         }
 
         // 生成配置 + 预检(`xray run -test`)：必须在动任何运行中的进程 / 防火墙规则之前完成
-        let active_path = match self.prepare_runtime_config(cfg).await {
+        let (active_path, new_veil_guards) = match self.prepare_runtime_config(cfg).await {
             Ok(p) => p,
             Err(e) => {
                 // 新配置过不了预检：核心还在正常运行就什么都不动(原配置继续工作)；
@@ -574,6 +631,8 @@ impl ProcessManager {
                 let _ = old.kill().await;
             }
         }
+        let veil_count = new_veil_guards.len();
+        *self.veil_bridges.lock().await = new_veil_guards;
 
         // 清掉上次遗留的孤儿 Xray(它们占着端口，会让下面的「端口就绪」判断被欺骗)
         let orphans = self.kill_orphan_xray();
@@ -696,6 +755,13 @@ impl ProcessManager {
             .map(|n| n.name.as_str())
             .unwrap_or("未知");
 
+        if veil_count > 0 {
+            self.push_log(
+                "system",
+                format!("内置原生 SS-Veil 抗检测传输引擎已就绪 ({veil_count} 个本地高速桥接通道)"),
+            )
+            .await;
+        }
         self.push_log(
             "system",
             format!(

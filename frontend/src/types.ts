@@ -32,6 +32,9 @@ export interface ProxyNode {
   xhttp_extra?: Record<string, unknown> | null
   obfs: string
   obfs_password: string
+  ssv_mode?: string
+  ssv_shaping?: string
+  ssv_crypto?: string
   fragment: boolean
   raw_uri?: string | null
   raw_outbound?: Record<string, unknown> | null

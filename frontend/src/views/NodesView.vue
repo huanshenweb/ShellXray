@@ -75,8 +75,13 @@ function stripe(id: string) {
   if (isActive(id)) return 'shadow-[inset_3px_0_0_var(--c-ok)]'
   return ''
 }
-function transport(n: { protocol: string; network: string; security: string }) {
+function transport(n: { protocol: string; network: string; security: string; ssv_mode?: string; alpn?: string }) {
   if (n.protocol === 'hysteria2') return 'quic · tls'
+  if (n.protocol === 'ssveil') {
+    const m = n.ssv_mode || 'shadow'
+    const a = n.alpn || (m === 'web' ? 'h2,h3' : 'h2')
+    return `${m} · ${a}`
+  }
   return `${n.network || 'tcp'} · ${n.security || 'none'}`
 }
 function sortMark(f: string) {

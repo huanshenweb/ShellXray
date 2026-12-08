@@ -19,16 +19,20 @@
 
 ## 核心特性
 
-- **原生抗封锁数据面**：直接使用上游 `XTLS/Xray-core`（26.x+），完整支持 `VLESS` 后量子加密（`mlkem768x25519plus`）、`REALITY`（含 `mldsa65Verify` / `pqv`）、`XTLS-Vision`、`XHTTP`（`extra` / `xPaddingBytes`）、`Hysteria2`（`ECH` + `Salamander` 混淆 + 自动探测叶子证书 SHA256 指纹固定）及自定义 Outbound JSON 原样透传。
+- **内置自研 `SS-Veil (ssv://)` 拟态抗检测协议**：
+  - 基于 Shadowsocks 对称 `iPSK/uPSK` + `BLAKE3` 极简内核演进，将一次性加密令牌无痕嵌入浏览器 TLS 1.3 标准 `legacy_session_id` 随机域，实现 `< 500 ns` 零特征隐式认证与固定 `8 MB` 双缓冲防重放；
+  - **免域名免证书开箱即用**：同时支持 **Mode B 无域名源站借用**（裸 IP 直连、自动校准源站 `ServerHello` 特征、主动探测零差异透明回落真实网站）与 **Mode A 自有域名真站双栈**（`TCP H2` + `UDP QUIC H3` 智能竞速与运营商 UDP 阻断毫秒级自动熔断）；
+  - **消除 `TLS-in-TLS` 且满速低耗**：三阶段自适应流量塑形打碎嵌套握手包长指纹，大流量稳态自动归零填充开销（有效载荷率 `> 98.5%`），直连单层硬件 AEAD 省去双重加密 CPU 损耗，空闲期零周期心跳；完整设计白皮书见 [`新协议文档/`](新协议文档/README.md)。
+- **全协议原生抗封锁数据面**：同时完整兼容上游 `XTLS/Xray-core`（26.x+），支持 `VLESS` 后量子加密（`mlkem768x25519plus`）、`REALITY`（含 `mldsa65Verify` / `pqv`）、`XTLS-Vision`、`XHTTP`（`extra` / `xPaddingBytes`）、`Hysteria2`（`ECH` + `Salamander` 混淆 + 自动探测叶子证书 SHA256 指纹固定）及自定义 Outbound JSON 原样透传。
 - **双栈防泄漏与硬件加速兼得**：
   - 自动阻断局域网公网 IPv6 直连转发与海外 UDP 443（QUIC）泄漏，解决运营商双栈环境下流量绕过代理裸奔导致的频繁阻断；
-  - 自动从 `geoip.dat` 提取 6,000+ 条国内 IPv4 网段装入内核 `ipset`（`shellxray_cn4`），国内流量在 `iptables` 层直接旁路放行，保留联发科 `mtkhnat` 硬件转发加速且不占 Xray CPU。
+  - 自动从 `geoip.dat` 提取 6,000+ 条国内 IPv4 网段装入内核 `ipset`（`shellxray_cn4`），国内流量在 `iptables` 层直接旁路放行，保留联发科 `mtkhnat` 硬件转发加速且不占代理 CPU。
 - **`v2rayN` 风格桌面级 Web 面板**：
-  - 页面任意位置按 `Ctrl + V` 直接从剪贴板批量识别导入 `vless://`、`hy2://`、`trojan://`、`vmess://`、`ss://`、Base64 订阅文本与 JSON；
-  - 支持手工新增/编辑节点、多选批量删除、导出分享链接、双通道订阅更新（防首次拉取死锁）、按设备 MAC 设置直连白名单或独立出口节点；
-  - 独立临时 Xray 实例并发跑 `Google 204` 真连接延迟测速，实时展示上下行速率与运行日志。
+  - 页面任意位置按 `Ctrl + V` 直接从剪贴板批量识别导入 **`ssv://`**、`vless://`、`hy2://`、`trojan://`、`vmess://`、`ss://`、Base64 订阅文本与 JSON；
+  - 支持手工新增/编辑节点（内置 `SS-Veil` 32 字节密钥一键生成器）、多选批量删除、导出分享链接、双通道订阅更新（防首次拉取死锁）、按设备 MAC 设置直连白名单或独立出口节点；
+  - 并发跑 `Google 204` 真连接延迟测速（`SS-Veil` 节点由进程内原生引擎直接测速，免额外子进程开销），实时展示上下行速率与运行日志。
 - **专为小米小闪存路由器优化（闪存压缩 + 内存运行）**：
-  - 控制面板单二进制仅 **`~3.7 MB`**（内嵌 Gzip 预压缩前端，常驻物理内存仅 **`~4.7 MB`**）；
+  - 控制面板单二进制仅 **`~3.9 MB`**（已内嵌 Gzip 前端与完整 `SS-Veil` 原生引擎，路由器运行物理内存仅 **`~4.7 ~ 7.7 MB`**）；
   - 核心与路由库采用 BusyBox 兼容的 `CRC32 xz` 高比压缩存放于 `/data/ShellXray`（整套仅占 `~13 MB`），开机自动解压至 `/tmp` 内存盘运行，日常运行闪存零写入磨损。
 - **断网兜底自愈（Fail-Open）**：
   - 每次切换配置前强制执行 `xray run -test` 与 `dnsmasq --test` 预检，未通过绝不切流；
@@ -102,7 +106,71 @@ sh /tmp/ShellXray/stage0_tmp_run.sh stop
 
 ---
 
-## 二、面板使用与日常维护说明
+## 二、`SS-Veil (ssv://)` 服务端 VPS 一键安装指南
+
+如果你自建海外 Linux VPS（Debian / Ubuntu / CentOS / Rocky 等，支持 `x86_64` 与 `arm64`），可使用仓库内置的 `onekey_ssveil_server.sh` 一键部署抗检测服务端并自动输出 `ssv://` 导入链接：
+
+### 1. 方式 A：无域名免证书一键安装（Mode B，默认推荐，开箱即用）
+无需购买域名或申请 SSL 证书，登录 VPS 执行一行命令即可自动下载对应架构静态二进制、生成 32 字节高熵 `iPSK` 密钥、校准借用源站并注册 `systemd` 开机自启：
+
+```bash
+sh -c "$(curl -fsSL https://raw.githubusercontent.com/huanshenweb/ShellXray/main/scripts/onekey_ssveil_server.sh)"
+```
+
+> **智能端口避让保护**：若服务器 `443` 端口空闲则自动监听 `443`；若检测到 `443` 已被 `Nginx` / `x-ui` 等现有业务占用，脚本会自动避让至 `9443` 端口，绝不破坏已有服务。
+
+如需手动指定端口与同机房低延迟借用源站 SNI（例如 `www.microsoft.com` / `www.cloudflare.com`）：
+```bash
+curl -fsSL https://raw.githubusercontent.com/huanshenweb/ShellXray/main/scripts/onekey_ssveil_server.sh -o /tmp/install_ssv.sh
+sh /tmp/install_ssv.sh --port 9443 --sni www.microsoft.com
+```
+
+安装完成后终端会直接打印生成的 **`ssv://...` 节点分享链接**，复制该链接到 `ShellXray` 网页按 **`Ctrl + V`** 即可秒级导入使用。
+
+---
+
+### 2. 方式 B：自有域名真站双栈一键安装（Mode A，`TCP H2 + UDP H3 QUIC`）
+如果你已有解析到该 VPS 的域名证书与本地 Web 伪装站（如本地 Nginx 监听 `127.0.0.1:8443` 或 `127.0.0.1:80`），可同时开启 `TLS 1.3 H2` 与 `QUIC H3` 双栈监听：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/huanshenweb/ShellXray/main/scripts/onekey_ssveil_server.sh -o /tmp/install_ssv.sh
+sh /tmp/install_ssv.sh --mode web --port 443 --domain node.example.com \
+  --cert /etc/nginx/ssl/node.example.com/fullchain.pem \
+  --key /etc/nginx/ssl/node.example.com/privkey.pem \
+  --fallback 127.0.0.1:8443
+```
+
+---
+
+### 3. 方式 C：本地离线上传一键安装（无需 VPS 访问 GitHub）
+如果已在本地通过 `.\build.ps1` 编译或下载好 `ssveil-server-linux-amd64`：
+
+```powershell
+scp .\dist\ssveil-server-linux-amd64 .\scripts\onekey_ssveil_server.sh root@YOUR_VPS_IP:/tmp/
+ssh root@YOUR_VPS_IP "sh /tmp/onekey_ssveil_server.sh --file /tmp/ssveil-server-linux-amd64"
+```
+
+---
+
+### 4. 服务端常用管理与卸载命令
+```bash
+# 重新查看已生成的 ssv:// 导入链接
+cat /etc/ssveil/share_links.txt
+
+# 查看服务运行状态与实时日志
+systemctl status ssveil-server
+journalctl -u ssveil-server -f
+
+# 单独生成新的 32 字节 Base64 预共享密钥 (iPSK / uPSK)
+/usr/local/bin/ssveil-server --gen-key
+
+# 一键彻底卸载 ssveil-server 并清理配置
+curl -fsSL https://raw.githubusercontent.com/huanshenweb/ShellXray/main/scripts/onekey_ssveil_server.sh | sh -s -- --uninstall
+```
+
+---
+
+## 三、面板使用与日常维护说明
 
 ### 1. 登录与添加节点
 1. 安装完成后，在局域网浏览器打开：**`http://192.168.31.1:8090`**（默认仅监听 `br-lan` 局域网 IPv4，绝不暴露到公网 IPv6）。
@@ -137,12 +205,12 @@ sh /data/ShellXray/scripts/uninstall.sh
 
 ---
 
-## 三、GitHub Actions 自动构建与发布工作流
+## 四、GitHub Actions 自动构建与发布工作流
 
 项目已内置完整的 CI/CD 工作流配置文件：`.github/workflows/build.yml`。
 
 ### 1. 触发方式
-1. **日常提交自动构建与单测**：每次向 `main` / `master` 推送代码或提交 PR 时，自动运行前端打包、后端 70+ 项单元测试、交叉编译 `arm64` / `amd64` 静态二进制，并在 Actions 页面生成 `shellxray-release-assets` 构建产物供下载。
+1. **日常提交自动构建与单测**：每次向 `main` / `master` 推送代码或提交 PR 时，自动运行前端打包、后端 90+ 项单元与端到端测试、交叉编译 `arm64` / `amd64` 静态二进制（含 `shellxray` 与 `ssveil-server`），并在 Actions 页面生成 `shellxray-release-assets` 构建产物供下载。
 2. **打标签自动发布正式版（GitHub Release）**：
    ```bash
    git add .
@@ -159,16 +227,19 @@ sh /data/ShellXray/scripts/uninstall.sh
 ### 2. 自动发布的产物清单
 | 文件名 | 适用设备与用途 |
 | :--- | :--- |
-| `shellxray-xiaomi-arm64-full.tar.gz` | **小米/红米 ARM64 路由器完整安装包**（含 `shellxray`、CRC32 压缩版 `xray.xz` / `geoip.dat.xz` / `geosite.dat.xz` 及自启脚本） |
+| `shellxray-xiaomi-arm64-full.tar.gz` | **小米/红米 ARM64 路由器完整安装包**（含内嵌 `SS-Veil` 引擎的 `shellxray`、CRC32 压缩版 `xray.xz` / `geoip.dat.xz` / `geosite.dat.xz` 及自启脚本） |
 | `shellxray-xiaomi-amd64-full.tar.gz` | **x86_64 软路由 / OpenWrt 完整安装包** |
 | `shellxray-linux-arm64` | ARM64 静态单文件控制面板（改面板代码后可直接覆盖 `/data/ShellXray/shellxray` 秒级热更新） |
 | `shellxray-linux-amd64` | x86_64 静态单文件控制面板 |
-| `onekey_install.sh` | 在线 / 离线二合一一键安装与无损升级脚本 |
+| `ssveil-server-linux-amd64` | **`SS-Veil` 服务端 x86_64 Linux 静态单文件二进制**（零依赖，`~2.15 MB`） |
+| `ssveil-server-linux-arm64` | **`SS-Veil` 服务端 ARM64 Linux 静态单文件二进制**（适配 Oracle ARM / 树莓派等服务器） |
+| `onekey_install.sh` | 路由器端在线 / 离线二合一一键安装与无损升级脚本 |
+| `onekey_ssveil_server.sh` | VPS 服务端 `SS-Veil` 一键部署 / 链接生成 / 卸载脚本 |
 | `SHA256SUMS.txt` | 全部发布文件的 SHA-256 校验和清单 |
 
 ---
 
-## 四、本地开发编译与 Docker 软路由仿真测试
+## 五、本地开发编译与 Docker 软路由仿真测试
 
 ### 1. Windows 本地一键交叉编译
 首次需安装 Node.js 20+、Rust（含 `x86_64-unknown-linux-musl` 与 `aarch64-unknown-linux-musl` target）以及 Python `ziglang` + `cargo-zigbuild`：

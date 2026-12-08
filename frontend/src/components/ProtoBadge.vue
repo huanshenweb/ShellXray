@@ -14,6 +14,8 @@ const tone = computed(() => {
       return 'bg-warn/15 text-warn'
     case 'shadowsocks':
       return 'bg-ok/15 text-ok'
+    case 'ssveil':
+      return 'bg-violet/15 text-violet'
     case 'hysteria2':
       return 'bg-fuchsia/15 text-fuchsia'
     default:

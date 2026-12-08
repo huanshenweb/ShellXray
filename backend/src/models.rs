@@ -136,6 +136,17 @@ pub struct ProxyNode {
     #[serde(default)]
     pub obfs_password: String,
 
+    // SS-Veil (SSV/1.0) specific
+    /// shadow (Mode B 无域名借站) | web (Mode A 自有域名真站) | cdn (七层 CDN 中转)
+    #[serde(default)]
+    pub ssv_mode: String,
+    /// balanced | stealth | lowlat
+    #[serde(default)]
+    pub ssv_shaping: String,
+    /// direct | inner
+    #[serde(default)]
+    pub ssv_crypto: String,
+
     /// Anti-DPI TLS ClientHello fragmentation
     #[serde(default)]
     pub fragment: bool,
@@ -180,17 +191,101 @@ impl ProxyNode {
         }
     }
 
-    /// 是否走 UDP 承载(Hysteria2 / mKCP / QUIC 传输)。
+    /// 是否为内置原生 `SS-Veil (SSV/1.0)` 协议节点
+    pub fn is_ssveil(&self) -> bool {
+        self.protocol.eq_ignore_ascii_case("ssveil")
+    }
+
+    pub fn effective_ssv_mode(&self) -> &'static str {
+        match self.ssv_mode.trim().to_ascii_lowercase().as_str() {
+            "web" => "web",
+            "cdn" => "cdn",
+            "shadow" => "shadow",
+            _ => {
+                // 未显式指定时：SNI 与服务器地址不同(或地址为裸 IP 且带 SNI)推断为 shadow，否则 web
+                let s = self.sni.trim();
+                if !s.is_empty() && !s.eq_ignore_ascii_case(self.address.trim()) {
+                    "shadow"
+                } else {
+                    "web"
+                }
+            }
+        }
+    }
+
+    /// 转换为内置原生 `SS-Veil` 客户端连接池运行参数
+    pub fn to_veil_client_config(
+        &self,
+        so_mark: Option<u32>,
+        max_carriers: usize,
+        buffer_pool_mb: usize,
+    ) -> crate::ssveil::client::VeilClientConfig {
+        use crate::ssveil::client::VeilClientConfig;
+        use crate::ssveil::crypto::ShapingProfile;
+        use crate::ssveil::tls13::VeilDeployMode;
+
+        let mode_str = self.effective_ssv_mode();
+        let mode = VeilDeployMode::from_str(mode_str);
+
+        let alpn_raw = self.alpn.trim().to_ascii_lowercase();
+        let (enable_h2_tcp, enable_h3_quic) = if alpn_raw.is_empty() {
+            (true, mode == VeilDeployMode::Web)
+        } else {
+            let has_h3 = alpn_raw.split(',').any(|p| p.trim() == "h3");
+            let has_h2 = alpn_raw
+                .split(',')
+                .any(|p| matches!(p.trim(), "h2" | "http/1.1"));
+            if !has_h2 && has_h3 {
+                (false, true)
+            } else {
+                (true, has_h3)
+            }
+        };
+
+        let pins: Vec<String> = crate::xray_gen::normalize_pcs(&self.tls_pcs)
+            .split(',')
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .collect();
+
+        VeilClientConfig {
+            server_host: self.address.clone(),
+            server_port: self.port,
+            credential: self.credential.clone(),
+            mode,
+            sni: self.sni.clone(),
+            fingerprint: if self.fingerprint.trim().is_empty() {
+                "chrome".to_string()
+            } else {
+                self.fingerprint.clone()
+            },
+            enable_h2_tcp,
+            enable_h3_quic,
+            force_inner_aead: self.ssv_crypto.trim().eq_ignore_ascii_case("inner"),
+            shaping: ShapingProfile::from_str(&self.ssv_shaping),
+            pinned_cert_sha256: pins,
+            verify_cert_name: self.tls_vcn.clone(),
+            so_mark,
+            max_carriers,
+            buffer_pool_mb,
+        }
+    }
+
+    /// 是否走纯 UDP 承载(Hysteria2 / mKCP / QUIC 传输，或仅启用 h3 的 SS-Veil)。
     pub fn is_udp_transport(&self) -> bool {
+        if self.is_ssveil() {
+            let a = self.alpn.trim().to_ascii_lowercase();
+            return a == "h3";
+        }
         self.protocol.eq_ignore_ascii_case("hysteria2")
             || matches!(self.network.as_str(), "kcp" | "quic" | "hysteria")
     }
 
     /// 是否需要经 `fragment-out`(TLS ClientHello 分片)拨号。
-    /// 分片只对 TCP 承载的 TLS / REALITY 有意义；Hysteria2、QUIC 等 UDP 传输与自定义 JSON 节点一律不分片，
-    /// 否则会把 UDP 拨号指向 TCP 分片出站，导致节点连不通。
+    /// 分片只对 Xray TCP 承载的 TLS / REALITY 有意义；SS-Veil 由内置原生拟态栈直接发送握手，不经 Xray 分片。
     pub fn needs_fragment(&self) -> bool {
         self.fragment
+            && !self.is_ssveil()
             && self.raw_outbound.is_none()
             && !self.is_udp_transport()
             && matches!(self.security.as_str(), "tls" | "reality")

@@ -8,6 +8,8 @@ mod process;
 mod quic_cert;
 mod recovery;
 mod speedtest;
+#[allow(dead_code)]
+mod ssveil;
 mod store;
 mod xray_gen;
 

@@ -42,6 +42,8 @@ export function protoShort(p: string): string {
   switch (p.toLowerCase()) {
     case 'shadowsocks':
       return 'SS'
+    case 'ssveil':
+      return 'SSV'
     case 'hysteria2':
       return 'HY2'
     default:

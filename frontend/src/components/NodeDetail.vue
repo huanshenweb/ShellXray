@@ -38,6 +38,22 @@ const rows = computed<[string, string][]>(() => {
   if (!n) return []
   const r: [string, string][] = []
   r.push(['服务器', `${n.address}:${n.port}`])
+  if (n.protocol === 'ssveil') {
+    const m = n.ssv_mode || (n.sni && n.sni !== n.address ? 'shadow' : 'web')
+    const modeLabel =
+      m === 'shadow' ? 'Mode B 无域名借站' : m === 'cdn' ? 'CDN 端到端加密' : 'Mode A 自有域名真站'
+    r.push(['拟态模式', modeLabel])
+    r.push(['承载协议', n.alpn || (m === 'web' ? 'h2,h3 (双栈自动熔断)' : 'h2 (TLS 1.3)')])
+    const shp = n.ssv_shaping || 'balanced'
+    r.push([
+      '流量塑形',
+      shp === 'stealth' ? '高强拟态掩护' : shp === 'lowlat' ? '游戏低延迟优先' : '三阶段均衡抗分析',
+    ])
+    if (n.sni) r.push(['伪装 SNI', n.sni])
+    r.push(['浏览器指纹', n.fingerprint || 'chrome'])
+    if (n.tls_pcs) r.push(['证书固定', '已设置 SHA256 指纹'])
+    return r
+  }
   r.push(['传输', n.protocol === 'hysteria2' ? 'QUIC (Hysteria2)' : n.network || 'tcp'])
   r.push(['安全', n.security || 'none'])
   if (n.sni) r.push(['SNI', n.sni])

@@ -11,6 +11,7 @@ dist/
 # Docker local binary cache & router migration backups
 docker/cache/
 backup_shellcrash/
+lab/shellxray
 
 # Logs and local env files
 *.log

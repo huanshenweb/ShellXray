@@ -1004,6 +1004,11 @@ async fn create_node(
     if node.address.trim().is_empty() && node.raw_outbound.is_none() {
         return err_resp(StatusCode::BAD_REQUEST, "服务器地址不能为空");
     }
+    if node.is_ssveil() && node.raw_outbound.is_none() {
+        if let Err(e) = crate::ssveil::crypto::parse_credential_pair(&node.credential) {
+            return err_resp(StatusCode::BAD_REQUEST, &format!("SS-Veil 密钥无效: {e}"));
+        }
+    }
     let mut cfg = state.config.write().await;
     if cfg.active_node_id.is_none() {
         cfg.active_node_id = Some(node.id.clone());
@@ -1024,6 +1029,11 @@ async fn update_node(
     let Some(pos) = cfg.nodes.iter().position(|n| n.id == id) else {
         return err_resp(StatusCode::NOT_FOUND, "节点不存在");
     };
+    if updated.is_ssveil() && updated.raw_outbound.is_none() {
+        if let Err(e) = crate::ssveil::crypto::parse_credential_pair(&updated.credential) {
+            return err_resp(StatusCode::BAD_REQUEST, &format!("SS-Veil 密钥无效: {e}"));
+        }
+    }
     updated.id = id.clone();
     let backup = cfg.nodes[pos].clone();
     // 连接参数变了，旧的测速结果(尤其是旧的「失败」，比如刚固定好证书指纹)就不再可信；仅改名则保留

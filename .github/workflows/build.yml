@@ -80,7 +80,9 @@ jobs:
           mkdir -p ../release-assets
           cp target/aarch64-unknown-linux-musl/release/shellxray ../release-assets/shellxray-linux-arm64
           cp target/x86_64-unknown-linux-musl/release/shellxray ../release-assets/shellxray-linux-amd64
-          chmod +x ../release-assets/shellxray-linux-*
+          cp target/aarch64-unknown-linux-musl/release/ssveil-server ../release-assets/ssveil-server-linux-arm64
+          cp target/x86_64-unknown-linux-musl/release/ssveil-server ../release-assets/ssveil-server-linux-amd64
+          chmod +x ../release-assets/shellxray-linux-* ../release-assets/ssveil-server-linux-*
 
       - name: Package Xiaomi Router Ready-to-Install Bundles (CRC32 XZ)
         env:
@@ -102,6 +104,7 @@ jobs:
           sed -i 's/\r$//' scripts/*.sh
           chmod +x scripts/*.sh
           cp scripts/onekey_install.sh release-assets/onekey_install.sh
+          cp scripts/onekey_ssveil_server.sh release-assets/onekey_ssveil_server.sh
 
           package_bundle() {
             local arch_label="$1"   # arm64 | amd64
@@ -134,7 +137,7 @@ jobs:
 
           (
             cd release-assets
-            sha256sum shellxray-linux-* shellxray-xiaomi-*-full.tar.gz onekey_install.sh > SHA256SUMS.txt
+            sha256sum shellxray-linux-* ssveil-server-linux-* shellxray-xiaomi-*-full.tar.gz onekey_*.sh > SHA256SUMS.txt
             ls -lh
             cat SHA256SUMS.txt
           )
@@ -157,5 +160,8 @@ jobs:
             release-assets/shellxray-xiaomi-amd64-full.tar.gz
             release-assets/shellxray-linux-arm64
             release-assets/shellxray-linux-amd64
+            release-assets/ssveil-server-linux-arm64
+            release-assets/ssveil-server-linux-amd64
             release-assets/onekey_install.sh
+            release-assets/onekey_ssveil_server.sh
             release-assets/SHA256SUMS.txt

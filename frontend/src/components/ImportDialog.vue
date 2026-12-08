@@ -33,7 +33,7 @@ function doImport() {
         ref="ta"
         v-model="importDialog.text"
         class="input h-64 font-mono text-[0.82rem] leading-relaxed"
-        placeholder="vless://…&#10;vmess://…&#10;trojan://…&#10;ss://…&#10;hysteria2://…&#10;&#10;每行一条；也可以直接粘贴 Base64 编码的订阅内容。"
+        placeholder="ssv://…&#10;vless://…&#10;vmess://…&#10;trojan://…&#10;ss://…&#10;hysteria2://…&#10;&#10;每行一条；也可以直接粘贴 Base64 编码的订阅内容。"
         spellcheck="false"
         @keydown.ctrl.enter.prevent="doImport"
         @keydown.meta.enter.prevent="doImport"

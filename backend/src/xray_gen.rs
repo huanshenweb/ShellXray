@@ -76,6 +76,28 @@ pub fn build_node_outbound(node: &ProxyNode, tag: &str, mark: Option<u32>) -> Va
                 }]
             }),
         ),
+        "ssveil" => {
+            // 供界面「查看 JSON」与参数变更比对使用的结构化描述（运行时由内置原生 SS-Veil 引擎接管本地 SOCKS5 桥）
+            let mode = node.effective_ssv_mode();
+            let pcs = normalize_pcs(&node.tls_pcs);
+            return json!({
+                "tag": tag,
+                "protocol": "ssveil (ShellXray Native Engine -> Local SOCKS5 Bridge)",
+                "settings": {
+                    "address": node.address,
+                    "port": node.port,
+                    "password": node.credential,
+                    "mode": mode,
+                    "sni": if node.sni.is_empty() { &node.address } else { &node.sni },
+                    "fingerprint": if node.fingerprint.is_empty() { "chrome" } else { &node.fingerprint },
+                    "alpn": if node.alpn.is_empty() { if mode == "web" { "h2,h3" } else { "h2" } } else { &node.alpn },
+                    "shaping": if node.ssv_shaping.is_empty() { "balanced" } else { &node.ssv_shaping },
+                    "crypto": if node.ssv_crypto.is_empty() { "auto" } else { &node.ssv_crypto },
+                    "pinnedPeerCertSha256": pcs,
+                    "sockoptMark": mark
+                }
+            });
+        }
         "hysteria2" => {
             // Xray native hysteria2 outbound uses protocol "hysteria" (v2) + hysteriaSettings stream
             let hy_stream = json!({
@@ -271,10 +293,46 @@ fn inject_sockopt_mark(outbound_obj: &mut Map<String, Value>, mark: u32) {
     }
 }
 
+/// 生成实际写入 Xray `config.running.json` 的出站对象：
+/// 对 `ssveil` 节点自动指向 `ProcessManager` 在本机 `127.0.0.1:<veil_port>` 拉起的原生 `SS-Veil` SOCKS5(TCP+UDP) 桥。
+pub fn build_runtime_outbound(
+    node: &ProxyNode,
+    tag: &str,
+    mark: Option<u32>,
+    veil_ports: &HashMap<String, u16>,
+) -> Result<Value, String> {
+    if node.is_ssveil() && node.raw_outbound.is_none() {
+        let port = veil_ports
+            .get(&node.id)
+            .copied()
+            .ok_or_else(|| format!("SS-Veil 节点 [{}] 本地桥接端口尚未就绪", node.name))?;
+        return Ok(json!({
+            "tag": tag,
+            "protocol": "socks",
+            "settings": {
+                "servers": [{
+                    "address": "127.0.0.1",
+                    "port": port
+                }]
+            }
+        }));
+    }
+    Ok(build_node_outbound(node, tag, mark))
+}
+
 pub fn generate_runtime_config(
     cfg: &AppConfig,
     has_geo: bool,
     mac_to_ip: &HashMap<String, String>,
+) -> Result<Value, String> {
+    generate_runtime_config_with_veil(cfg, has_geo, mac_to_ip, &HashMap::new())
+}
+
+pub fn generate_runtime_config_with_veil(
+    cfg: &AppConfig,
+    has_geo: bool,
+    mac_to_ip: &HashMap<String, String>,
+    veil_ports: &HashMap<String, u16>,
 ) -> Result<Value, String> {
     let active_id = cfg
         .active_node_id
@@ -287,7 +345,12 @@ pub fn generate_runtime_config(
         .ok_or_else(|| "所选活动节点不存在".to_string())?;
 
     let mut outbounds = Vec::new();
-    outbounds.push(build_node_outbound(active_node, "proxy", Some(255)));
+    outbounds.push(build_runtime_outbound(
+        active_node,
+        "proxy",
+        Some(255),
+        veil_ports,
+    )?);
 
     let mut need_fragment = active_node.needs_fragment();
 
@@ -308,7 +371,12 @@ pub fn generate_runtime_config(
                         if dev_node.needs_fragment() {
                             need_fragment = true;
                         }
-                        outbounds.push(build_node_outbound(dev_node, &tag, Some(255)));
+                        outbounds.push(build_runtime_outbound(
+                            dev_node,
+                            &tag,
+                            Some(255),
+                            veil_ports,
+                        )?);
                     }
                     device_rules.push(json!({
                         "type": "field",

@@ -5,8 +5,9 @@
 DATA_DIR="/data/ShellXray"
 TMP_DIR="/tmp/ShellXray"
 
-# Bail out cleanly (no-op) if binary does not exist
+# Bail out cleanly (no-op) if binary does not exist or manual disable marker is set
 [ -x "$DATA_DIR/shellxray" ] || exit 0
+[ -e "$DATA_DIR/panel.disabled" ] && exit 0
 
 (
     trap '' HUP INT TERM
@@ -18,12 +19,6 @@ TMP_DIR="/tmp/ShellXray"
 
     mkdir -p "$TMP_DIR"
 
-    # Prevent concurrent cold-boot xz extraction if cron/fw3 fires while still extracting
-    if command -v flock >/dev/null 2>&1; then
-        exec 9>"$TMP_DIR/include.lock"
-        flock -n 9 || exit 0
-    fi
-
     # Preserve persistent Dropbear SSH host key on Xiaomi ramfs /etc across reboots
     if [ ! -s /etc/dropbear/dropbear_rsa_host_key ] && [ -s /data/etc/dropbear_rsa_host_key ]; then
         mkdir -p /etc/dropbear
@@ -33,24 +28,33 @@ TMP_DIR="/tmp/ShellXray"
 
     # Keep single-instance 3s Fail-Open watchdog daemon alive (<=6s recovery on xray crash/OOM)
     if [ -x "$DATA_DIR/scripts/watchdog.sh" ]; then
-        SHELLXRAY_DATA_DIR="$DATA_DIR" SHELLXRAY_TMP_DIR="$TMP_DIR" "$DATA_DIR/scripts/watchdog.sh" daemon >/dev/null 2>&1 &
+        SHELLXRAY_DATA_DIR="$DATA_DIR" SHELLXRAY_TMP_DIR="$TMP_DIR" "$DATA_DIR/scripts/watchdog.sh" daemon </dev/null >/dev/null 2>&1 &
     fi
 
     if ! pidof shellxray >/dev/null 2>&1; then
-        # Extract compressed xray-core / geo assets into RAM disk /tmp if stored on /data
-        if [ ! -x "$TMP_DIR/xray" ] && [ -f "$DATA_DIR/xray.xz" ]; then
-            xz -dc "$DATA_DIR/xray.xz" > "$TMP_DIR/xray.part" && chmod +x "$TMP_DIR/xray.part" && mv -f "$TMP_DIR/xray.part" "$TMP_DIR/xray"
-        fi
-        for geo in geoip.dat geosite.dat; do
-            if [ ! -f "$TMP_DIR/$geo" ] && [ -f "$DATA_DIR/${geo}.xz" ]; then
-                xz -dc "$DATA_DIR/${geo}.xz" > "$TMP_DIR/${geo}.part" && mv -f "$TMP_DIR/${geo}.part" "$TMP_DIR/$geo"
+        # Lock ONLY around cold-boot xz extraction + launch (and close FD 9 in child daemon so lock never leaks!)
+        (
+            if command -v flock >/dev/null 2>&1; then
+                exec 9>"$TMP_DIR/boot_extract.lock"
+                flock -n 9 || exit 0
             fi
-        done
 
-        "$DATA_DIR/shellxray" \
-            --lan-iface br-lan \
-            --data-dir "$DATA_DIR" \
-            --tmp-dir "$TMP_DIR" </dev/null >/dev/null 2>&1 &
+            if [ ! -x "$TMP_DIR/xray" ] && [ -f "$DATA_DIR/xray.xz" ]; then
+                xz -dc "$DATA_DIR/xray.xz" > "$TMP_DIR/xray.part" && chmod +x "$TMP_DIR/xray.part" && mv -f "$TMP_DIR/xray.part" "$TMP_DIR/xray"
+            fi
+            for geo in geoip.dat geosite.dat; do
+                if [ ! -f "$TMP_DIR/$geo" ] && [ -f "$DATA_DIR/${geo}.xz" ]; then
+                    xz -dc "$DATA_DIR/${geo}.xz" > "$TMP_DIR/${geo}.part" && mv -f "$TMP_DIR/${geo}.part" "$TMP_DIR/$geo"
+                fi
+            done
+
+            if ! pidof shellxray >/dev/null 2>&1; then
+                "$DATA_DIR/shellxray" \
+                    --lan-iface br-lan \
+                    --data-dir "$DATA_DIR" \
+                    --tmp-dir "$TMP_DIR" 9>&- </dev/null >/dev/null 2>&1 &
+            fi
+        )
     fi
 ) </dev/null >/dev/null 2>&1 &
 

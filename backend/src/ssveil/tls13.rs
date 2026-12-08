@@ -824,7 +824,45 @@ pub struct Tls13Stream<S> {
     pub early_app_plaintext: Vec<u8>,
 }
 
+/// 独立的 TLS 1.3 读取半部（自带 64KB 预读字节缓冲，单次 `read()` 系统调用批量解出多条记录，
+/// 且在专属读取协程中运行，彻底根除 `tokio::select!` 中途取消导致的半条记录字节丢失与 `bad_record_mac` 断流！）
+pub struct Tls13ReadHalf<R> {
+    io: R,
+    read_key: Tls13RecordKey,
+    early_app_plaintext: Vec<u8>,
+    wire_buf: Vec<u8>,
+    read_pos: usize,
+    fatal_alert_code: Option<u8>,
+}
+
+/// 独立的 TLS 1.3 写入半部（在专属写入协程中运行，与下行解密完全并行全双工）
+pub struct Tls13WriteHalf<W> {
+    io: W,
+    write_key: Tls13RecordKey,
+    wire_scratch: Vec<u8>,
+}
+
 impl<S: AsyncRead + AsyncWrite + Unpin> Tls13Stream<S> {
+    /// 拆分为完全独立的无锁全双工 `(Tls13ReadHalf, Tls13WriteHalf)`
+    pub fn into_split(self) -> (Tls13ReadHalf<tokio::io::ReadHalf<S>>, Tls13WriteHalf<tokio::io::WriteHalf<S>>) {
+        let (r, w) = tokio::io::split(self.io);
+        (
+            Tls13ReadHalf {
+                io: r,
+                read_key: self.read_key,
+                early_app_plaintext: self.early_app_plaintext,
+                wire_buf: Vec::with_capacity(65536),
+                read_pos: 0,
+                fatal_alert_code: None,
+            },
+            Tls13WriteHalf {
+                io: w,
+                write_key: self.write_key,
+                wire_scratch: Vec::with_capacity(32768 + 128),
+            },
+        )
+    }
+
     /// 发送应用层明文（自动按 16 KB 上限切分为标准 TLS 1.3 `0x17` 加密记录）
     pub async fn write_app_data(&mut self, data: &[u8]) -> std::io::Result<()> {
         let mut wire = Vec::with_capacity(data.len() + 64);
@@ -838,10 +876,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Tls13Stream<S> {
         self.io.write_all(&wire).await
     }
 
-    /// 读取下一条应用层数据记录；
-    /// - 自动忽略握手后可能到达的 `NewSessionTicket`；
-    /// - 收到 `close_notify` Alert 返回 `Ok(None)`（标准 EOF）；
-    /// - 若密文被主动探测器篡改，立即回发标准 RFC 8446 `Alert(2, 20 bad_record_mac)` 后返回错误！
+    /// 读取下一条应用层数据记录
     pub async fn read_app_data(&mut self) -> std::io::Result<Option<Vec<u8>>> {
         if !self.early_app_plaintext.is_empty() {
             return Ok(Some(std::mem::take(&mut self.early_app_plaintext)));
@@ -855,7 +890,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Tls13Stream<S> {
             }
             let rlen = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
             if rlen > 16384 + 256 {
-                let _ = send_plain_fatal_alert(&mut self.io, 22).await; // record_overflow
+                let _ = send_plain_fatal_alert(&mut self.io, 22).await;
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     "TLS 1.3 record overflow",
@@ -876,19 +911,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Tls13Stream<S> {
                         }
                         Ok((TLS_CONTENT_ALERT, alert_bytes)) => {
                             if alert_bytes.len() >= 2 && alert_bytes[1] == 0 {
-                                return Ok(None); // close_notify
+                                return Ok(None);
                             }
                             return Err(std::io::Error::new(
                                 std::io::ErrorKind::ConnectionReset,
                                 "peer sent TLS alert",
                             ));
                         }
-                        Ok((TLS_CONTENT_HANDSHAKE, _)) => {
-                            // Post-handshake NewSessionTicket 等消息静默跳过
-                            continue;
-                        }
+                        Ok((TLS_CONTENT_HANDSHAKE, _)) => continue,
                         _ => {
-                            // 关键反主动探测特性：任何比特翻转篡改回送标准 TLS bad_record_mac (Alert 20)
                             let _ = send_plain_fatal_alert(&mut self.io, 20).await;
                             return Err(std::io::Error::new(
                                 std::io::ErrorKind::InvalidData,
@@ -898,7 +929,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Tls13Stream<S> {
                     }
                 }
                 _ => {
-                    let _ = send_plain_fatal_alert(&mut self.io, 10).await; // unexpected_message
+                    let _ = send_plain_fatal_alert(&mut self.io, 10).await;
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
                         "unexpected TLS content type",
@@ -906,6 +937,149 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Tls13Stream<S> {
                 }
             }
         }
+    }
+
+    pub async fn send_close_notify(&mut self) -> std::io::Result<()> {
+        let rec = self
+            .write_key
+            .encrypt_record(TLS_CONTENT_ALERT, &[1, 0], 0);
+        self.io.write_all(&rec).await?;
+        self.io.shutdown().await
+    }
+}
+
+impl<R: AsyncRead + Unpin> Tls13ReadHalf<R> {
+    pub fn take_fatal_alert(&mut self) -> Option<u8> {
+        self.fatal_alert_code.take()
+    }
+
+    /// 批量缓冲读取并解密当前已到达的所有完整 TLS 1.3 应用数据记录，合并返回以最大化吞吐
+    pub async fn read_app_data(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+        if !self.early_app_plaintext.is_empty() {
+            return Ok(Some(std::mem::take(&mut self.early_app_plaintext)));
+        }
+        let mut out_plain = Vec::new();
+
+        loop {
+            // 先尝试从内存缓冲里一次性解出所有已完整到达的 TLS 记录（零额外系统调用！）
+            while self.wire_buf.len() - self.read_pos >= 5 {
+                let p = self.read_pos;
+                let hdr = [
+                    self.wire_buf[p],
+                    self.wire_buf[p + 1],
+                    self.wire_buf[p + 2],
+                    self.wire_buf[p + 3],
+                    self.wire_buf[p + 4],
+                ];
+                let rlen = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
+                if rlen > 16384 + 256 {
+                    self.fatal_alert_code = Some(22);
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "TLS 1.3 record overflow",
+                    ));
+                }
+                if self.wire_buf.len() - p < 5 + rlen {
+                    break;
+                }
+                self.read_pos += 5 + rlen;
+
+                match hdr[0] {
+                    TLS_CONTENT_CHANGE_CIPHER_SPEC => continue,
+                    TLS_CONTENT_ALERT => {
+                        if !out_plain.is_empty() {
+                            return Ok(Some(out_plain));
+                        }
+                        return Ok(None);
+                    }
+                    TLS_CONTENT_APPLICATION_DATA => {
+                        let body_slice = &mut self.wire_buf[p + 5..p + 5 + rlen];
+                        match self.read_key.decrypt_record(&hdr, body_slice) {
+                            Ok((TLS_CONTENT_APPLICATION_DATA, plain)) => {
+                                if !plain.is_empty() {
+                                    out_plain.extend_from_slice(&plain);
+                                }
+                            }
+                            Ok((TLS_CONTENT_ALERT, alert_bytes)) => {
+                                if !out_plain.is_empty() {
+                                    return Ok(Some(out_plain));
+                                }
+                                if alert_bytes.len() >= 2 && alert_bytes[1] == 0 {
+                                    return Ok(None);
+                                }
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::ConnectionReset,
+                                    "peer sent TLS alert",
+                                ));
+                            }
+                            Ok((TLS_CONTENT_HANDSHAKE, _)) => continue,
+                            _ => {
+                                self.fatal_alert_code = Some(20);
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    "TLS 1.3 bad_record_mac",
+                                ));
+                            }
+                        }
+                    }
+                    _ => {
+                        self.fatal_alert_code = Some(10);
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "unexpected TLS content type",
+                        ));
+                    }
+                }
+            }
+
+            if self.read_pos == self.wire_buf.len() {
+                self.wire_buf.clear();
+                self.read_pos = 0;
+            } else if self.read_pos >= 32768 {
+                self.wire_buf.drain(0..self.read_pos);
+                self.read_pos = 0;
+            }
+
+            // 如果内存缓冲里已经解出了有效应用数据，立即交付上层，绝不多等下一次网络包！
+            if !out_plain.is_empty() {
+                return Ok(Some(out_plain));
+            }
+
+            // 否则发起单次最多 32KB 的大块系统读取
+            let old_len = self.wire_buf.len();
+            self.wire_buf.resize(old_len + 32768, 0);
+            match self.io.read(&mut self.wire_buf[old_len..]).await {
+                Ok(0) => {
+                    self.wire_buf.truncate(old_len);
+                    return Ok(None);
+                }
+                Ok(n) => {
+                    self.wire_buf.truncate(old_len + n);
+                }
+                Err(e) => {
+                    self.wire_buf.truncate(old_len);
+                    return Err(e);
+                }
+            }
+        }
+    }
+}
+
+impl<W: AsyncWrite + Unpin> Tls13WriteHalf<W> {
+    pub async fn write_app_data(&mut self, data: &[u8]) -> std::io::Result<()> {
+        self.wire_scratch.clear();
+        for chunk in data.chunks(16384) {
+            self.wire_scratch.extend_from_slice(&self.write_key.encrypt_record(
+                TLS_CONTENT_APPLICATION_DATA,
+                chunk,
+                0,
+            ));
+        }
+        self.io.write_all(&self.wire_scratch).await
+    }
+
+    pub async fn send_plain_alert(&mut self, desc: u8) -> std::io::Result<()> {
+        send_plain_fatal_alert(&mut self.io, desc).await
     }
 
     pub async fn send_close_notify(&mut self) -> std::io::Result<()> {
@@ -1125,10 +1299,23 @@ pub struct ClientTls13Config {
 
 /// 客户端执行零特征隐式认证 TLS 1.3 握手，并在 `ClientFinished` 同一个 TCP 写缓冲区捎带发出 `first_app_flight`（0-RTT 首包载荷）！
 pub async fn client_handshake_tls13<S: AsyncRead + AsyncWrite + Unpin>(
-    mut io: S,
+    io: S,
     cfg: &ClientTls13Config,
     first_app_flight: &[u8],
 ) -> Result<Tls13Stream<S>, String> {
+    client_handshake_tls13_with_exporter(io, cfg, |_| first_app_flight.to_vec()).await
+}
+
+/// 在计算出 `exporter_64` 后立即构造 `Veil-Preface + STREAM_OPEN`，与 `ClientFinished` 合并于单次 TCP 系统调用发出（立省 1 个跨境 RTT！）
+pub async fn client_handshake_tls13_with_exporter<S, F>(
+    mut io: S,
+    cfg: &ClientTls13Config,
+    build_first_flight: F,
+) -> Result<Tls13Stream<S>, String>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: FnOnce(&[u8; 64]) -> Vec<u8>,
+{
     let rng_sys = SystemRandom::new();
     let eph_priv = EphemeralPrivateKey::generate(&X25519, &rng_sys)
         .map_err(|_| "生成 X25519 密钥失败".to_string())?;
@@ -1311,17 +1498,18 @@ pub async fn client_handshake_tls13<S: AsyncRead + AsyncWrite + Unpin>(
     let read_app_key = Tls13RecordKey::new(cipher_suite, &app_secrets.s_ap);
 
     // 4. 在单次 TCP write 调用中合并发出: CCS + {ClientFinished} + {0-RTT Veil-Preface & STREAM_OPEN}
+    let first_app_flight = build_first_flight(&app_secrets.exporter_64);
     let c_fin_data = compute_finished_verify_data(&hs_secrets.c_hs, &th_ch_sf);
     let c_fin_hs = wrap_handshake_msg(TLS_HS_FINISHED, &c_fin_data);
     let c_fin_rec = c_hs_key.encrypt_record(TLS_CONTENT_HANDSHAKE, &c_fin_hs, 0);
 
-    let mut flight = Vec::with_capacity(6 + c_fin_rec.len() + first_app_flight.len() + 32);
+    let mut flight = Vec::with_capacity(6 + c_fin_rec.len() + first_app_flight.len() + 64);
     flight.extend_from_slice(&[TLS_CONTENT_CHANGE_CIPHER_SPEC, 0x03, 0x03, 0x00, 0x01, 0x01]);
     flight.extend_from_slice(&c_fin_rec);
-    if !first_app_flight.is_empty() {
+    for chunk in first_app_flight.chunks(16384) {
         flight.extend_from_slice(&write_app_key.encrypt_record(
             TLS_CONTENT_APPLICATION_DATA,
-            first_app_flight,
+            chunk,
             0,
         ));
     }

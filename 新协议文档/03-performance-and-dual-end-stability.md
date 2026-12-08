@@ -19,8 +19,12 @@
 
 - **`writev` / `sendmsg` 向量化零拷贝拼装**：`Veil-Frame` 6 字节帧头在栈上生成，与有效载荷 Buffer Slice 及静态零填充页（Static Zero Page）通过 Scatter-Gather I/O 一次性送入 TLS 记录加密器，热路径**零 `memcpy` 拼接**。
 - **0-RTT 代理载荷首飞（Zero-Extra-RTT Piggybacking）**：
-  - 连接池有热连接时：新代理请求直接封装为 `STREAM_OPEN`（含目标地址 + 应用首包）立即发出，**代理层附加建连延迟 = `0 ms`**；
-  - 冷启动建连时：`ClientFinished` + `Veil-Preface` + `STREAM_OPEN` + 应用首包合并在**同一次 TCP 发送系统调用**中发出，相比传统 SOCKS5/Trojan 分步握手减少 `1 ~ 2` 个跨境 RTT。
+  - 连接池启动即后台预热首条 TCP 承载连接；热连接就绪时，新代理请求直接封装为 `STREAM_OPEN`（含目标地址 + 应用首包）立即发出，**代理层附加建连延迟 = `0 ms`**；
+  - 冷启动/扩容建连时：`CCS` + `ClientFinished` + `Veil-Preface` + `STREAM_OPEN` + 应用首包合并在**同一次 TCP 发送系统调用**中发出，相比传统 SOCKS5/Trojan 分步握手减少 `1 ~ 2` 个跨境 RTT。
+- **无锁并行承载扩容（Lock-Free Parallel Carrier Scaling）**：
+  - 当单条 TCP 承载连接上的活跃流达到软阈值（`SOFT_STREAMS_PER_CARRIER = 3`）时，连接池无锁并行拨号建立新 TCP 承载连接（默认池上限 `6` 条并行连接 + `60s` 本地 DNS 缓存），既享受多连接聚合内核 `BBR cwnd` 吞吐优势，又避免单连接过多子流挤占窗口。
+- **全双工读写分离与异步取消安全（Cancellation-Safe Full-Duplex Split）**：
+  - 客户端与服务端的 TLS 1.3 承载层均拆分为独立的 `Tls13ReadHalf`（配备 `64 KB` 预分配缓冲、一次 `32 KB` 系统调用批量解包多条 TLS 记录，且**绝不置于 `tokio::select!` 分支中**）与 `Tls13WriteHalf`（批量合并写出与按需 DPD 定时器），从根源上杜绝异步 `select!` 取消半读 TLS 记录引发的字节丢失与 `bad_record_mac` 断流。
 
 ### 1.2 「大象流 / 老鼠流」双车道分舱调度（根治 TCP 队头阻塞）
 
@@ -66,6 +70,7 @@ stateDiagram-v2
     HalfOpen_Probe --> Degraded_TCP_Only: 探测仍失败，退避时间翻倍
 ```
 
+- **零阻塞后台 Happy-Eyeballs 双栈探测**：在 `h2,h3` 双栈模式下，前台请求**绝不同步等待 `H3-QUIC` 握手超时**——若尚无已就绪的热 QUIC 连接，前台请求 `0 ms` 立即走 `H2-TCP` 转发，同时后台异步探测 `H3-QUIC`，避免运营商阻断 UDP 时产生 `1.6s+` 的首包卡顿。
 - **UDP 转发无缝兜底**：当处于 `DualActive` 时，客户端代理的 UDP 流量走 `H3-QUIC` 原生 `DATAGRAM`（极致低延迟）；一旦触发 `Degraded_TCP_Only` 熔断，所有新旧 UDP 会话**在 `50 ms` 内自动无缝切换为通过 `H2-TCP` 的 `UDP_ASSOC_DATA` 帧封装传输**，上层游戏/语音/DNS 全程不断网。
 
 ---
@@ -84,10 +89,10 @@ stateDiagram-v2
 
 > **路由器低内存保护线（Hard Memory Ceiling）**：在 `profile = "router"` 预设下，缓冲池硬上限锁定为 **`8 MB`**（整个客户端进程常驻物理内存 RSS 稳定在 **`< 14 MB`**）。当全局缓冲池使用率达 `85%` 时，自动暂停发放额外大窗口扩容信用，从物理机制上**彻底杜绝大流量下载触发路由器 Linux OOM Killer**。
 
-### 3.2 流级信用窗口背压（Per-Stream Credit Flow Control）
+### 3.2 流级高带宽时延积信用窗口背压（Per-Stream High-BDP Credit Flow Control）
 
-- 每条子流初始接收窗口为 `256 KB`。只有当本地局域网设备（如手机/电脑）真正从套接字读走数据、归还 Slab 缓冲块后，客户端才向服务端回发 `STREAM_WINDOW` 信用增量（达到窗口 `50%` 阈值批量合并发送一次，减少控制帧开销）。
-- 即使局域网内某台旧手机 Wi-Fi 信号极差导致接收停滞，也只会通过背压暂停服务端对该单一子流的读取，**绝不会在路由器内存中堆积未发送数据，更不会阻塞局域网内其他设备的承载连接**。
+- 每条子流初始接收窗口提升为 **`2048 KB (2 MB)`**（在 `150 ms` 跨海高 RTT 链路上单流即可跑满 `> 100 Mbps`，多流聚合轻松跑满百兆/千兆宽带），并在每消费 `256 KB` 数据后通过非阻塞通道批量回发一次 `STREAM_WINDOW` 信用增量。
+- 下行子流分发采用大容量非阻塞投递（`try_send`），即使局域网内某台旧手机 Wi-Fi 信号极差导致单流接收停滞，也只会通过流级窗口背压暂停服务端对该单一子流的读取，**绝不会反压阻塞同承载连接上的其他活跃子流，也不会在路由器内存中无限堆积数据**。
 
 ### 3.3 零心跳特征的「按需死链检测」与秒级对冲自愈（On-Demand DPD & Hedging）
 

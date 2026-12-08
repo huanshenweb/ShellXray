@@ -28,8 +28,8 @@ pub const MAX_FRAME_PAYLOAD: usize = 32 * 1024;
 /// 单帧最大附加填充 (4 KB)
 pub const MAX_FRAME_PADDING: usize = 4 * 1024;
 
-/// 默认初始流级接收信用窗口 (256 KB)
-pub const DEFAULT_INIT_WINDOW_KB: u16 = 256;
+/// 默认初始流级接收信用窗口 (2048 KB = 2 MB，保障 150ms+ 跨境高 BDP 链路单流即可跑满百兆以上带宽)
+pub const DEFAULT_INIT_WINDOW_KB: u16 = 2048;
 
 /// 兼容 Shadowsocks 规范的目标地址 (`[ATYP][DST.ADDR][DST.PORT]`)
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

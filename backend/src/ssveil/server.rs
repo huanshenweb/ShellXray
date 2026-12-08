@@ -15,8 +15,8 @@ use crate::ssveil::tls13::{
     ServerPreAuthOutcome, ServerTlsIdentity, Tls13Stream, VeilDeployMode,
 };
 use crate::ssveil::wire::{
-    BoundedSlabPool, FrameDecoder, TargetAddr, VeilFrame, DEFAULT_INIT_WINDOW_KB, FLAG_ACK_REQ,
-    FLAG_FIN, FRAME_CARRIER_CHAFF, FRAME_CARRIER_GOAWAY, FRAME_STREAM_DATA, FRAME_STREAM_FIN,
+    BoundedSlabPool, FrameDecoder, TargetAddr, VeilFrame, FLAG_ACK_REQ, FLAG_FIN,
+    FRAME_CARRIER_CHAFF, FRAME_CARRIER_GOAWAY, FRAME_STREAM_DATA, FRAME_STREAM_FIN,
     FRAME_STREAM_OPEN, FRAME_STREAM_RST, FRAME_STREAM_WINDOW, FRAME_UDP_ASSOC_DATA,
 };
 use rand::{Rng, RngCore};
@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{mpsc, Notify, RwLock, Semaphore};
+use tokio::sync::{mpsc, oneshot, Notify, RwLock, Semaphore};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VeilServerUserConfig {
@@ -416,19 +416,25 @@ impl VeilServerRuntime {
 
     async fn drive_authenticated_tcp_carrier(
         &self,
-        mut tls_stream: Tls13Stream<TcpStream>,
+        tls_stream: Tls13Stream<TcpStream>,
         auth: VerifiedHandshake,
     ) -> Result<(), ()> {
         let (expected_cv, s_verify) =
             compute_exporter_verifiers(&auth.auth_key, &tls_stream.exporter_64);
 
+        // 拆分为完全独立的无锁全双工 ReadHalf / WriteHalf，彻底杜绝 `select!` 取消读记录导致的流中断！
+        let (mut tls_reader, mut tls_writer) = tls_stream.into_split();
+
         // 1. 读取并校验客户端 24B Veil-Preface (+ 可选 32B inner_aead Salt)
         let needed_preface = if auth.inner_aead { 56 } else { 24 };
-        let mut pbuf = Vec::with_capacity(128);
+        let mut pbuf = Vec::with_capacity(256);
         while pbuf.len() < needed_preface {
             let Ok(Ok(Some(chunk))) =
-                tokio::time::timeout(Duration::from_secs(8), tls_stream.read_app_data()).await
+                tokio::time::timeout(Duration::from_secs(8), tls_reader.read_app_data()).await
             else {
+                if let Some(code) = tls_reader.take_fatal_alert() {
+                    let _ = tls_writer.send_plain_alert(code).await;
+                }
                 return Err(());
             };
             pbuf.extend_from_slice(&chunk);
@@ -464,10 +470,89 @@ impl VeilServerRuntime {
             ));
         }
 
-        let mut pending_server_preface = Some(s_preface_reply);
         let initial_frame_bytes = pbuf.split_off(needed_preface);
 
-        let (tx_down, mut rx_down) = mpsc::channel::<VeilFrame>(256);
+        let (tx_down, mut rx_down) = mpsc::channel::<VeilFrame>(1024);
+        let (alert_tx, mut alert_rx) = oneshot::channel::<Option<u8>>();
+
+        let sub_streams: Arc<StdMutex<HashMap<u16, ServerSubStream>>> =
+            Arc::new(StdMutex::new(HashMap::new()));
+        let udp_table: Arc<StdMutex<HashMap<u16, ServerUdpAssoc>>> =
+            Arc::new(StdMutex::new(HashMap::new()));
+
+        // 2. 启动独立的下行批量加密写入协程（与上行读取完全并行全双工！）
+        let sub_for_writer = Arc::clone(&sub_streams);
+        let udp_for_writer = Arc::clone(&udp_table);
+        let writer_handle = tokio::spawn(async move {
+            // 立即发回 ServerVerify（顺带合并队列中已就绪的下行帧）
+            let mut first_out = s_preface_reply;
+            let mut frame_batch = Vec::with_capacity(32768);
+            while frame_batch.len() < 16384 {
+                match rx_down.try_recv() {
+                    Ok(nf) => nf.encode_into(&mut frame_batch),
+                    Err(_) => break,
+                }
+            }
+            if !frame_batch.is_empty() {
+                if let Some(cipher) = s2c_inner.as_mut() {
+                    first_out.extend_from_slice(&cipher.seal_chunk(&frame_batch));
+                } else {
+                    first_out.extend_from_slice(&frame_batch);
+                }
+            }
+            if tls_writer.write_app_data(&first_out).await.is_err() {
+                return;
+            }
+
+            let mut idle_check = tokio::time::interval(Duration::from_secs(30));
+            idle_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut last_io = Instant::now();
+
+            loop {
+                tokio::select! {
+                    biased;
+
+                    res = &mut alert_rx => {
+                        if let Ok(Some(code)) = res {
+                            let _ = tls_writer.send_plain_alert(code).await;
+                        }
+                        break;
+                    }
+
+                    first_opt = rx_down.recv() => {
+                        let Some(first_f) = first_opt else { break };
+                        last_io = Instant::now();
+                        frame_batch.clear();
+                        first_f.encode_into(&mut frame_batch);
+                        while frame_batch.len() < 32768 {
+                            match rx_down.try_recv() {
+                                Ok(nf) => nf.encode_into(&mut frame_batch),
+                                Err(_) => break,
+                            }
+                        }
+                        let write_res = if let Some(cipher) = s2c_inner.as_mut() {
+                            tls_writer.write_app_data(&cipher.seal_chunk(&frame_batch)).await
+                        } else {
+                            tls_writer.write_app_data(&frame_batch).await
+                        };
+                        if write_res.is_err() {
+                            break;
+                        }
+                    }
+
+                    _ = idle_check.tick() => {
+                        evict_idle_udp_assocs(&udp_for_writer);
+                        let active_cnt = sub_for_writer.lock().unwrap_or_else(|e| e.into_inner()).len();
+                        if active_cnt == 0 && last_io.elapsed() >= Duration::from_secs(180) {
+                            let _ = tls_writer.send_close_notify().await;
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        // 3. 当前协程作为纯粹的、不可被取消的上行解密分发循环！
         let mut decoder = FrameDecoder::new();
         let mut inner_rx_raw = Vec::new();
 
@@ -475,117 +560,61 @@ impl VeilServerRuntime {
             if let Some(cipher) = c2s_inner.as_mut() {
                 inner_rx_raw.extend_from_slice(&initial_frame_bytes);
                 if !drain_inner_aead_chunks(cipher, &mut inner_rx_raw, &mut decoder) {
+                    let _ = alert_tx.send(None);
+                    let _ = writer_handle.await;
                     return Err(());
                 }
             } else {
                 decoder.feed(&initial_frame_bytes);
             }
-        }
-
-        let sub_streams: Arc<StdMutex<HashMap<u16, ServerSubStream>>> =
-            Arc::new(StdMutex::new(HashMap::new()));
-        let udp_table: Arc<StdMutex<HashMap<u16, ServerUdpAssoc>>> =
-            Arc::new(StdMutex::new(HashMap::new()));
-
-        while let Ok(Some(f)) = decoder.next_frame() {
-            self.dispatch_server_uplink_frame(&auth, f, &tx_down, &sub_streams, &udp_table)
-                .await;
-        }
-
-        // 若首飞包里已触发下行回包，立即随首个下行记录合并发出 ServerVerify；否则独立发回确认
-        if let Some(pref) = pending_server_preface.take() {
-            let mut first_out = pref;
-            while first_out.len() < 8192 {
-                match rx_down.try_recv() {
-                    Ok(nf) => {
-                        if let Some(cipher) = s2c_inner.as_mut() {
-                            first_out.extend_from_slice(&cipher.seal_chunk(&nf.to_bytes()));
-                        } else {
-                            nf.encode_into(&mut first_out);
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-            if tls_stream.write_app_data(&first_out).await.is_err() {
-                return Err(());
+            while let Ok(Some(f)) = decoder.next_frame() {
+                self.dispatch_server_uplink_frame(&auth, f, &tx_down, &sub_streams, &udp_table)
+                    .await;
             }
         }
 
-        let mut idle_check = tokio::time::interval(Duration::from_secs(30));
-        idle_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut last_io = Instant::now();
-
-        loop {
-            tokio::select! {
-                biased;
-
-                in_res = tls_stream.read_app_data() => {
-                    let Ok(Some(chunk)) = in_res else { break };
-                    last_io = Instant::now();
-                    if let Some(cipher) = c2s_inner.as_mut() {
-                        inner_rx_raw.extend_from_slice(&chunk);
-                        if !drain_inner_aead_chunks(cipher, &mut inner_rx_raw, &mut decoder) {
-                            break;
-                        }
-                    } else {
-                        decoder.feed(&chunk);
-                    }
-                    let mut bad_frame = false;
-                    loop {
-                        match decoder.next_frame() {
-                            Ok(Some(f)) => {
-                                self.dispatch_server_uplink_frame(&auth, f, &tx_down, &sub_streams, &udp_table).await;
-                            }
-                            Ok(None) => break,
-                            Err(_) => {
-                                bad_frame = true;
-                                break;
-                            }
-                        }
-                    }
-                    if bad_frame {
-                        break;
-                    }
+        while let Ok(Some(chunk)) = tls_reader.read_app_data().await {
+            if let Some(cipher) = c2s_inner.as_mut() {
+                inner_rx_raw.extend_from_slice(&chunk);
+                if !drain_inner_aead_chunks(cipher, &mut inner_rx_raw, &mut decoder) {
+                    break;
                 }
-
-                Some(first_f) = rx_down.recv() => {
-                    last_io = Instant::now();
-                    let mut batch = Vec::with_capacity(4096);
-                    first_f.encode_into(&mut batch);
-                    while batch.len() < 16384 {
-                        match rx_down.try_recv() {
-                            Ok(nf) => nf.encode_into(&mut batch),
-                            Err(_) => break,
-                        }
+            } else {
+                decoder.feed(&chunk);
+            }
+            let mut bad_frame = false;
+            loop {
+                match decoder.next_frame() {
+                    Ok(Some(f)) => {
+                        self.dispatch_server_uplink_frame(
+                            &auth,
+                            f,
+                            &tx_down,
+                            &sub_streams,
+                            &udp_table,
+                        )
+                        .await;
                     }
-                    let out = if let Some(cipher) = s2c_inner.as_mut() {
-                        cipher.seal_chunk(&batch)
-                    } else {
-                        batch
-                    };
-                    if tls_stream.write_app_data(&out).await.is_err() {
-                        break;
-                    }
-                }
-
-                _ = idle_check.tick() => {
-                    // 定期回收空闲超时的 UDP Full-Cone 关联套接字，杜绝长期运行句柄泄漏
-                    evict_idle_udp_assocs(&udp_table);
-                    let active_cnt = sub_streams.lock().unwrap_or_else(|e| e.into_inner()).len();
-                    if active_cnt == 0 && last_io.elapsed() >= Duration::from_secs(180) {
-                        let _ = tls_stream.send_close_notify().await;
+                    Ok(None) => break,
+                    Err(_) => {
+                        bad_frame = true;
                         break;
                     }
                 }
             }
+            if bad_frame {
+                break;
+            }
         }
 
+        let _ = alert_tx.send(tls_reader.take_fatal_alert());
         sub_streams
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         udp_table.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        drop(tx_down);
+        let _ = writer_handle.await;
         Ok(())
     }
 
@@ -608,7 +637,7 @@ impl VeilServerRuntime {
                     return;
                 };
                 let sid = frame.stream_id;
-                let (up_tx, up_rx) = mpsc::channel::<ServerUplinkMsg>(64);
+                let (up_tx, up_rx) = mpsc::channel::<ServerUplinkMsg>(256);
                 if !init_data.is_empty() {
                     let _ = up_tx.try_send(ServerUplinkMsg::Data(init_data.to_vec()));
                 }
@@ -650,11 +679,18 @@ impl VeilServerRuntime {
                     .get(&frame.stream_id)
                     .map(|s| s.tx.clone());
                 if let Some(tx) = tx_opt {
-                    if !frame.payload.is_empty() {
-                        let _ = tx.send(ServerUplinkMsg::Data(frame.payload)).await;
+                    if !frame.payload.is_empty()
+                        && tx.try_send(ServerUplinkMsg::Data(frame.payload)).is_err()
+                    {
+                        sub_streams
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&frame.stream_id);
+                        let _ = tx_down.try_send(VeilFrame::stream_rst(frame.stream_id, 0x04));
+                        return;
                     }
                     if fin {
-                        let _ = tx.send(ServerUplinkMsg::Fin).await;
+                        let _ = tx.try_send(ServerUplinkMsg::Fin);
                     }
                 }
             }
@@ -665,7 +701,7 @@ impl VeilServerRuntime {
                     .get(&frame.stream_id)
                     .map(|s| s.tx.clone());
                 if let Some(tx) = tx_opt {
-                    let _ = tx.send(ServerUplinkMsg::Fin).await;
+                    let _ = tx.try_send(ServerUplinkMsg::Fin);
                 }
             }
             FRAME_STREAM_RST => {
@@ -779,7 +815,7 @@ fn spawn_server_tcp_outbound(
 
         let writer = async move {
             let mut unacked: u32 = 0;
-            let batch_win = ((DEFAULT_INIT_WINDOW_KB as u32) * 1024) / 2;
+            let batch_win: u32 = 256 * 1024;
             while let Some(msg) = up_rx.recv().await {
                 match msg {
                     ServerUplinkMsg::Data(bytes) => {
@@ -788,10 +824,11 @@ fn spawn_server_tcp_outbound(
                             break;
                         }
                         unacked = unacked.saturating_add(blen);
-                        if unacked >= batch_win {
-                            let _ = tx_win
-                                .send(VeilFrame::stream_window(stream_id, unacked))
-                                .await;
+                        if unacked >= batch_win
+                            && tx_win
+                                .try_send(VeilFrame::stream_window(stream_id, unacked))
+                                .is_ok()
+                        {
                             unacked = 0;
                         }
                     }
@@ -805,7 +842,7 @@ fn spawn_server_tcp_outbound(
 
         let reader = async move {
             let mut shaper = StreamShaper::new(profile, true);
-            let mut buf = slab.checkout(16384);
+            let mut buf = slab.checkout(32768);
             loop {
                 match r_read.read(&mut buf).await {
                     Ok(0) => {
@@ -819,7 +856,7 @@ fn spawn_server_tcp_outbound(
                                 return;
                             }
                             let _ = tokio::time::timeout(
-                                Duration::from_millis(250),
+                                Duration::from_millis(150),
                                 credit_notify.notified(),
                             )
                             .await;
@@ -831,9 +868,6 @@ fn spawn_server_tcp_outbound(
                         );
 
                         let shaped = shaper.shape_data(stream_id, &buf[..n], false);
-                        if shaped.jitter_micros > 0 {
-                            tokio::time::sleep(Duration::from_micros(shaped.jitter_micros)).await;
-                        }
                         for f in shaped.frames {
                             if tx_down.send(f).await.is_err() {
                                 slab.checkin(buf);
@@ -1461,5 +1495,163 @@ mod tests {
         assert!(is_forbidden_private_ip("127.0.0.1".parse().unwrap()));
         assert!(is_forbidden_private_ip("10.0.0.1".parse().unwrap()));
         assert!(!is_forbidden_private_ip("8.8.8.8".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn concurrent_multistream_bidirectional_heavy_transfer_no_corruption() {
+        // 启动一个全双工并发回显靶机：一边接收上行大数据流，一边并发回写变换后的下行大数据流，
+        // 专门高强度触发同一 TCP 承载连接上的上下行并发读写与窗口更新（验证无 select! 截断损坏与无死锁）。
+        let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = echo_listener.accept().await {
+                let _ = stream.set_nodelay(true);
+                tokio::spawn(async move {
+                    let (mut r, mut w) = stream.into_split();
+                    let mut len_hdr = [0u8; 4];
+                    if r.read_exact(&mut len_hdr).await.is_err() {
+                        return;
+                    }
+                    let total = u32::from_be_bytes(len_hdr) as usize;
+                    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
+                    let reader = tokio::spawn(async move {
+                        let mut rem = total;
+                        let mut buf = vec![0u8; 19_997];
+                        while rem > 0 {
+                            let want = rem.min(buf.len());
+                            let Ok(n) = r.read(&mut buf[..want]).await else {
+                                break;
+                            };
+                            if n == 0 {
+                                break;
+                            }
+                            rem -= n;
+                            let transformed: Vec<u8> = buf[..n].iter().map(|b| b ^ 0xA5).collect();
+                            if tx.send(transformed).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    while let Some(chunk) = rx.recv().await {
+                        if w.write_all(&chunk).await.is_err() {
+                            break;
+                        }
+                    }
+                    let _ = w.shutdown().await;
+                    let _ = reader.await;
+                });
+            }
+        });
+
+        let decoy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let decoy_addr = decoy_listener.local_addr().unwrap();
+
+        let ipsk = generate_psk_base64();
+        let srv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = srv_listener.local_addr().unwrap();
+
+        let srv_rt = VeilServerRuntime::build(VeilServerConfig {
+            listen_tcp: srv_addr.to_string(),
+            listen_udp: None,
+            mode: "shadow".to_string(),
+            identity_psk: ipsk.clone(),
+            users: Vec::new(),
+            fallback_dest: decoy_addr.to_string(),
+            allowed_sni: vec!["www.microsoft.com".to_string()],
+            cert_pem_path: None,
+            key_pem_path: None,
+            replay_window_sec: 90,
+            replay_filter_memory_mb: 2,
+            block_private_outbound: false,
+            bulkhead: FallbackBulkheadConfig::default(),
+        })
+        .unwrap();
+        tokio::spawn(async move {
+            let _ = srv_rt.serve_with_listener(srv_listener).await;
+        });
+
+        let client_pool = VeilClientPool::new(VeilClientConfig {
+            server_host: "127.0.0.1".to_string(),
+            server_port: srv_addr.port(),
+            credential: ipsk,
+            mode: VeilDeployMode::Shadow,
+            sni: "www.microsoft.com".to_string(),
+            fingerprint: "chrome".to_string(),
+            enable_h2_tcp: true,
+            enable_h3_quic: false,
+            force_inner_aead: false,
+            shaping: ShapingProfile::Balanced,
+            pinned_cert_sha256: Vec::new(),
+            verify_cert_name: String::new(),
+            so_mark: None,
+            max_carriers: 4,
+            buffer_pool_mb: 8,
+        })
+        .unwrap();
+
+        let (bridge_addr, _stop_tx) = client_pool
+            .spawn_local_mixed_bridge("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+
+        // 16 条子流同时发起 SOCKS5 双向 384KB 全双工并发传输（总计 ~12MB 交错并发负载）
+        let mut handles = Vec::new();
+        for idx in 0..16usize {
+            handles.push(tokio::spawn(async move {
+                let mut s = TcpStream::connect(bridge_addr).await.unwrap();
+                let _ = s.set_nodelay(true);
+                // SOCKS5 greeting
+                s.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+                let mut greet_resp = [0u8; 2];
+                s.read_exact(&mut greet_resp).await.unwrap();
+                assert_eq!(greet_resp, [0x05, 0x00]);
+
+                // SOCKS5 CONNECT to echo_addr (IPv4)
+                let IpAddr::V4(ip4) = echo_addr.ip() else {
+                    panic!("expected ipv4");
+                };
+                let mut req = vec![0x05, 0x01, 0x00, 0x01];
+                req.extend_from_slice(&ip4.octets());
+                req.extend_from_slice(&echo_addr.port().to_be_bytes());
+                s.write_all(&req).await.unwrap();
+                let mut conn_resp = [0u8; 10];
+                s.read_exact(&mut conn_resp).await.unwrap();
+                assert_eq!(conn_resp[1], 0x00, "SOCKS5 connect failed on stream {idx}");
+
+                let payload_size: usize = 384 * 1024;
+                let mut payload = vec![0u8; payload_size];
+                for (i, b) in payload.iter_mut().enumerate() {
+                    *b = ((i.wrapping_mul(31).wrapping_add(idx * 17)) & 0xFF) as u8;
+                }
+                let expected: Vec<u8> = payload.iter().map(|b| b ^ 0xA5).collect();
+
+                let (mut sr, mut sw) = s.into_split();
+                let writer = tokio::spawn(async move {
+                    sw.write_all(&(payload_size as u32).to_be_bytes())
+                        .await
+                        .unwrap();
+                    // 故意以非对齐分片连续写入，模拟高频交错应用层帧
+                    for chunk in payload.chunks(11_317) {
+                        sw.write_all(chunk).await.unwrap();
+                    }
+                });
+
+                let mut received = vec![0u8; payload_size];
+                sr.read_exact(&mut received).await.unwrap();
+                writer.await.unwrap();
+                assert_eq!(
+                    blake3::hash(&received),
+                    blake3::hash(&expected),
+                    "stream {idx} data corrupted!"
+                );
+            }));
+        }
+
+        for h in handles {
+            tokio::time::timeout(Duration::from_secs(20), h)
+                .await
+                .expect("multistream stress test timed out")
+                .unwrap();
+        }
     }
 }

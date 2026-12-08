@@ -562,7 +562,7 @@ impl ProcessManager {
         let mut ports = HashMap::new();
         let mut guards = Vec::new();
         for node in needed {
-            let pool = VeilClientPool::new(node.to_veil_client_config(Some(255), 4, 8))
+            let pool = VeilClientPool::new(node.to_veil_client_config(Some(255), 6, 12))
                 .map_err(|e| format!("初始化 SS-Veil 节点 [{}] 失败: {e}", node.name))?;
             let (addr, stop_tx) = pool
                 .spawn_local_mixed_bridge("127.0.0.1:0".parse().unwrap())

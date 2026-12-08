@@ -1,9 +1,10 @@
-//! `SS-Veil` 客户端核心引擎：
-//! - 拟态浏览器连接池（`2 ~ 4` 动态承载连接 + 随机流量/寿命 `CARRIER_GOAWAY` 无损软轮转）；
-//! - 「大象流 / 老鼠流」双车道自动分舱隔离（防大文件下载队头阻塞网页/SSH/DNS）；
-//! - `H2-TCP` + `H3-QUIC`（含 RFC 9221 原生不可靠 UDP Datagram）智能竞速与 UDP 阻断毫秒级熔断回退；
-//! - 零空闲心跳特征的「按需死链检测（On-Demand DPD）」与秒级故障自愈；
-//! - 本地 `127.0.0.1` 混合接入桥（同时支持 SOCKS5 `CONNECT`、SOCKS5 `UDP ASSOCIATE` 与 HTTP `CONNECT`）。
+//! `SS-Veil` 高吞吐全双工客户端核心引擎：
+//! - 读写物理分离（`Tls13ReadHalf` / `Tls13WriteHalf` 独立双协程 + 64KB 批量预读），彻底消除 `select!` 取消断流；
+//! - 无锁并行扩池（`SOFT_STREAMS_PER_CARRIER = 3`，并发突发时自动并行建立多条 TCP BBR 承载连接，叠加初始拥塞窗口，
+//!   连接热身完成后新请求 `0-RTT` 秒开，兼顾 VLESS 的多连接爆发力与 H2 连接池的零握手延迟）；
+//! - 真正的 `1-RTT` 握手捎带首飞（`ClientFinished + Veil-Preface + STREAM_OPEN` 单次系统调用合并发出）；
+//! - 零阻塞后台 `H3-QUIC` Happy-Eyeballs 探测（UDP 被阻断时前台请求 `0 ms` 零等待直走 `H2-TCP`）；
+//! - `2 MB` 高 BDP 流级信用窗口与无阻塞下行分发。
 
 use crate::ssveil::crypto::{
     compute_exporter_verifiers, ct_eq_16, parse_credential_pair, ClientKeyMaterial,
@@ -11,7 +12,7 @@ use crate::ssveil::crypto::{
 };
 use crate::ssveil::shaper::{sample_preface_target_len, StreamShaper};
 use crate::ssveil::tls13::{
-    client_handshake_tls13, ClientTls13Config, Tls13Stream, VeilDeployMode,
+    client_handshake_tls13_with_exporter, ClientTls13Config, Tls13Stream, VeilDeployMode,
 };
 use crate::ssveil::wire::{
     BoundedSlabPool, FrameDecoder, TargetAddr, VeilFrame, ATYP_DOMAIN, ATYP_IPV4, ATYP_IPV6,
@@ -33,10 +34,14 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{mpsc, oneshot, Mutex, Notify, RwLock};
 
-/// 大象流判定阈值：单子流累计下行+上行超过 512 KB 后将该承载连接标记为大流量车道
+/// 大象流判定阈值：单子流累计超过 512 KB 后将该承载连接标记为大流量车道
 const ELEPHANT_FLOW_BYTES: usize = 512 * 1024;
-/// 单条承载连接最大并发子流上限（对齐真实浏览器 H2 并发习惯）
-const MAX_STREAMS_PER_CARRIER: usize = 24;
+/// 软并发扩池阈值：当现有连接活跃流均 >= 3 且总连接数未达上限时，自动并行开启新承载连接以叠加 TCP 拥塞窗口
+const SOFT_STREAMS_PER_CARRIER: usize = 3;
+/// 单条承载连接最大并发子流上限
+const MAX_STREAMS_PER_CARRIER: usize = 32;
+/// 单流下行通道容量（256 * 16KB >= 2MB 信用窗口，确保非阻塞分发永不反压卡死同连接其他子流）
+const STREAM_EVENT_CHAN_CAP: usize = 256;
 
 #[derive(Debug, Clone)]
 pub struct VeilClientConfig {
@@ -75,14 +80,19 @@ impl VeilClientConfig {
 enum DownlinkEvent {
     Data(Vec<u8>),
     Fin,
-    Rst(u8),
+    Rst,
     Window(u32),
+}
+
+enum CarrierOutCmd {
+    Frame(VeilFrame),
+    FatalAlert(u8),
+    CloseReaderEof,
 }
 
 /// 单条活跃 `H2-TCP` 承载连接句柄
 struct TcpCarrierHandle {
-    id: u64,
-    tx: mpsc::Sender<VeilFrame>,
+    tx: mpsc::Sender<CarrierOutCmd>,
     streams: Arc<StdMutex<HashMap<u16, mpsc::Sender<DownlinkEvent>>>>,
     udp_assocs: Arc<StdMutex<HashMap<u16, mpsc::Sender<(Option<TargetAddr>, Vec<u8>)>>>>,
     next_stream_id: AtomicU16,
@@ -101,7 +111,7 @@ struct TcpCarrierHandle {
 }
 
 impl TcpCarrierHandle {
-    fn is_usable_for_new_stream(&self, prefer_fast_lane: bool) -> bool {
+    fn is_usable(&self, prefer_fast_lane: bool, max_streams: usize) -> bool {
         if self.dead.load(Ordering::Acquire) || self.draining.load(Ordering::Acquire) {
             return false;
         }
@@ -111,13 +121,11 @@ impl TcpCarrierHandle {
             self.draining.store(true, Ordering::Release);
             return false;
         }
-        if self.active_streams.load(Ordering::Relaxed) >= MAX_STREAMS_PER_CARRIER {
+        let active = self.active_streams.load(Ordering::Relaxed);
+        if active >= max_streams {
             return false;
         }
-        if prefer_fast_lane
-            && self.is_bulk_lane.load(Ordering::Relaxed)
-            && self.active_streams.load(Ordering::Relaxed) > 0
-        {
+        if prefer_fast_lane && self.is_bulk_lane.load(Ordering::Relaxed) && active > 0 {
             return false;
         }
         true
@@ -125,15 +133,16 @@ impl TcpCarrierHandle {
 
     fn alloc_odd_stream_id(&self) -> Option<u16> {
         let id = self.next_stream_id.fetch_add(2, Ordering::Relaxed);
-        if id >= 65000 {
+        if id >= 64000 {
             self.draining.store(true, Ordering::Release);
-            if id == u16::MAX {
+            if id >= 65533 {
                 return None;
             }
         }
         Some(id)
     }
 
+    #[inline]
     fn now_rel_ms(&self) -> u64 {
         self.boot_epoch.elapsed().as_millis() as u64
     }
@@ -165,13 +174,21 @@ pub struct VeilClientPool {
     cfg: VeilClientConfig,
     keys: ClientKeyMaterial,
     slab: Arc<BoundedSlabPool>,
+    cached_remote: RwLock<Option<(SocketAddr, Instant)>>,
     tcp_carriers: RwLock<Vec<Arc<TcpCarrierHandle>>>,
-    tcp_dial_lock: Mutex<()>,
+    tcp_dialing: AtomicUsize,
     quic_carrier: RwLock<Option<Arc<QuicCarrierHandle>>>,
     quic_dial_lock: Mutex<()>,
+    quic_dialing: AtomicBool,
     quic_breaker: StdMutex<QuicBreakerState>,
-    carrier_seq: AtomicU64,
     last_error: StdMutex<Option<String>>,
+}
+
+struct DialingGuard<'a>(&'a AtomicUsize);
+impl Drop for DialingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl VeilClientPool {
@@ -183,15 +200,16 @@ impl VeilClientPool {
             cfg,
             keys,
             slab,
+            cached_remote: RwLock::new(None),
             tcp_carriers: RwLock::new(Vec::new()),
-            tcp_dial_lock: Mutex::new(()),
+            tcp_dialing: AtomicUsize::new(0),
             quic_carrier: RwLock::new(None),
             quic_dial_lock: Mutex::new(()),
+            quic_dialing: AtomicBool::new(false),
             quic_breaker: StdMutex::new(QuicBreakerState {
                 consec_failures: 0,
                 open_until: None,
             }),
-            carrier_seq: AtomicU64::new(1),
             last_error: StdMutex::new(None),
         }))
     }
@@ -204,6 +222,17 @@ impl VeilClientPool {
         if let Ok(mut g) = self.last_error.lock() {
             *g = Some(msg.into());
         }
+    }
+
+    async fn resolve_cached_server(&self) -> Result<SocketAddr, String> {
+        if let Some((sa, ts)) = *self.cached_remote.read().await {
+            if ts.elapsed() < Duration::from_secs(60) {
+                return Ok(sa);
+            }
+        }
+        let sa = resolve_host_port(&self.cfg.server_host, self.cfg.server_port).await?;
+        *self.cached_remote.write().await = Some((sa, Instant::now()));
+        Ok(sa)
     }
 
     fn should_try_quic(&self) -> bool {
@@ -230,15 +259,65 @@ impl VeilClientPool {
     fn on_quic_failure(&self) {
         if let Ok(mut st) = self.quic_breaker.lock() {
             st.consec_failures = st.consec_failures.saturating_add(1);
-            if st.consec_failures >= 2 || !self.cfg.enable_h2_tcp {
-                let shift = (st.consec_failures.saturating_sub(2)).min(4);
-                let secs = (30u64 << shift).min(300);
-                st.open_until = Some(Instant::now() + Duration::from_secs(secs));
-            }
+            let shift = (st.consec_failures.saturating_sub(1)).min(4);
+            let secs = (30u64 << shift).min(300);
+            st.open_until = Some(Instant::now() + Duration::from_secs(secs));
         }
     }
 
-    /// 代理一条本地入站 TCP 字节流至远端 `target`（支持 0-RTT 首包应用数据捎带）
+    async fn get_warm_quic(&self) -> Option<Arc<QuicCarrierHandle>> {
+        self.quic_carrier
+            .read()
+            .await
+            .as_ref()
+            .filter(|q| q.is_usable())
+            .cloned()
+    }
+
+    /// 异步后台无阻塞尝试升级 QUIC H3（绝不在前台卡住用户 TCP 请求等待 UDP 超时！）
+    fn trigger_background_quic_probe(self: &Arc<Self>) {
+        if !self.should_try_quic() {
+            return;
+        }
+        if self
+            .quic_dialing
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let pool = Arc::clone(self);
+        tokio::spawn(async move {
+            match pool.obtain_quic_carrier().await {
+                Ok(_) => pool.on_quic_success(),
+                Err(_) => pool.on_quic_failure(),
+            }
+            pool.quic_dialing.store(false, Ordering::Release);
+        });
+    }
+
+    /// 预热一条热连接驻留连接池，使首个用户请求享受 `0 ms` 握手延迟
+    pub fn trigger_prewarm_tcp(self: &Arc<Self>) {
+        if !self.cfg.enable_h2_tcp {
+            return;
+        }
+        let pool = Arc::clone(self);
+        tokio::spawn(async move {
+            if pool.tcp_carriers.read().await.iter().any(|c| !c.dead.load(Ordering::Acquire)) {
+                return;
+            }
+            if pool.tcp_dialing.load(Ordering::Acquire) > 0 {
+                return;
+            }
+            pool.tcp_dialing.fetch_add(1, Ordering::AcqRel);
+            let _dg = DialingGuard(&pool.tcp_dialing);
+            if let Ok(c) = pool.dial_new_tcp_carrier(None).await {
+                pool.tcp_carriers.write().await.push(c);
+            }
+        });
+    }
+
+    /// 代理一条本地入站 TCP 字节流至远端 `target`
     pub async fn proxy_tcp_stream(
         self: &Arc<Self>,
         local_io: TcpStream,
@@ -247,31 +326,44 @@ impl VeilClientPool {
     ) -> Result<(), String> {
         let _ = local_io.set_nodelay(true);
 
-        // 1. 若 H3-QUIC 可用且熔断器闭合，优先走流间零队头阻塞的 QUIC 双向流；失败毫秒级无感切回 H2-TCP
+        // 1. Happy-Eyeballs H3-QUIC：若后台已建好热 QUIC 连接则 0ms 直接走 QUIC；
+        //    若尚未建好且同时开启了 H2-TCP，则异步触发后台 QUIC 探测，当前请求 0ms 直走 H2-TCP！
         if self.should_try_quic() {
-            match self.obtain_quic_carrier().await {
-                Ok(qc) => {
-                    if let Ok((send, recv)) = qc.conn.open_bi().await {
+            if let Some(qc) = self.get_warm_quic().await {
+                if let Ok((send, recv)) = qc.conn.open_bi().await {
+                    return self
+                        .drive_quic_tcp_stream(local_io, send, recv, target, initial_payload)
+                        .await;
+                } else {
+                    qc.dead.store(true, Ordering::Release);
+                    self.on_quic_failure();
+                }
+            } else if !self.cfg.enable_h2_tcp {
+                // 用户显式指定了纯 H3-QUIC 单栈模式
+                match self.obtain_quic_carrier().await {
+                    Ok(qc) => {
                         self.on_quic_success();
+                        let (send, recv) = qc
+                            .conn
+                            .open_bi()
+                            .await
+                            .map_err(|e| format!("打开 QUIC 流失败: {e}"))?;
                         return self
                             .drive_quic_tcp_stream(local_io, send, recv, target, initial_payload)
                             .await;
-                    } else {
-                        qc.dead.store(true, Ordering::Release);
-                        self.on_quic_failure();
                     }
-                }
-                Err(e) => {
-                    self.on_quic_failure();
-                    if !self.cfg.enable_h2_tcp {
+                    Err(e) => {
+                        self.on_quic_failure();
                         self.record_err(&e);
                         return Err(e);
                     }
                 }
+            } else {
+                self.trigger_background_quic_probe();
             }
         }
 
-        // 2. 主稳态 H2-TCP 拟态浏览器连接池路径（支持 0-RTT 首飞合并）
+        // 2. 高并发并行 H2-TCP 连接池路径
         self.proxy_via_tcp_pool(local_io, target, initial_payload)
             .await
     }
@@ -284,7 +376,6 @@ impl VeilClientPool {
         target: TargetAddr,
         initial_payload: &[u8],
     ) -> Result<(), String> {
-        // 首包帧: [0x01][TargetAddr][InitialPayload]
         let mut open_hdr = Vec::with_capacity(32 + initial_payload.len());
         open_hdr.push(0x01);
         target.encode_into(&mut open_hdr)?;
@@ -299,7 +390,7 @@ impl VeilClientPool {
         let slab_down = Arc::clone(&self.slab);
 
         let up = async move {
-            let mut buf = slab_up.checkout(16384);
+            let mut buf = slab_up.checkout(32768);
             loop {
                 match l_read.read(&mut buf).await {
                     Ok(0) => {
@@ -321,7 +412,7 @@ impl VeilClientPool {
         };
 
         let down = async move {
-            let mut buf = slab_down.checkout(16384);
+            let mut buf = slab_down.checkout(32768);
             loop {
                 match q_recv.read(&mut buf).await {
                     Ok(Some(0)) | Ok(None) => {
@@ -343,6 +434,112 @@ impl VeilClientPool {
         Ok(())
     }
 
+    /// 无锁并行扩池选择：
+    /// - 若存在轻载热连接 (< 3 条并发流) -> 0ms 直接复用；
+    /// - 若所有现有热连接均已承载 >= 3 条流，且 `活跃连接数 + 正在握手数 < max_carriers` ->
+    ///   **无需持锁等待**，直接并行发起一条新 TCP 承载连接并 1-RTT 捎带发出当前请求（消除单 TCP 慢启动瓶颈！）；
+    /// - 若连接池已达上限 (`max_carriers`) -> 负载均衡选择当前活跃流最少的热连接复用。
+    async fn acquire_carrier_or_dial(
+        self: &Arc<Self>,
+        open_builder: impl FnOnce(u16) -> Result<VeilFrame, String>,
+    ) -> Result<(Arc<TcpCarrierHandle>, u16, mpsc::Receiver<DownlinkEvent>, bool), String> {
+        let max_pool = self.cfg.max_carriers.max(1);
+
+        // 第 1 步：优先寻找轻载 (< SOFT_STREAMS_PER_CARRIER) 热连接
+        let (light_pick, full_pick, alive_count) = {
+            let mut guard = self.tcp_carriers.write().await;
+            guard.retain(|c| {
+                !c.dead.load(Ordering::Acquire)
+                    && !(c.draining.load(Ordering::Acquire)
+                        && c.active_streams.load(Ordering::Relaxed) == 0)
+            });
+            let alive = guard.len();
+            let light = guard
+                .iter()
+                .filter(|c| c.is_usable(true, SOFT_STREAMS_PER_CARRIER))
+                .min_by_key(|c| c.active_streams.load(Ordering::Relaxed))
+                .cloned();
+            let any = guard
+                .iter()
+                .filter(|c| c.is_usable(true, MAX_STREAMS_PER_CARRIER))
+                .min_by_key(|c| c.active_streams.load(Ordering::Relaxed))
+                .or_else(|| {
+                    guard
+                        .iter()
+                        .filter(|c| c.is_usable(false, MAX_STREAMS_PER_CARRIER))
+                        .min_by_key(|c| c.active_streams.load(Ordering::Relaxed))
+                })
+                .cloned();
+            (light, any, alive)
+        };
+
+        if let Some(c) = light_pick {
+            if let Some(sid) = c.alloc_odd_stream_id() {
+                let (ev_tx, ev_rx) = mpsc::channel(STREAM_EVENT_CHAN_CAP);
+                c.streams
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(sid, ev_tx);
+                c.active_streams.fetch_add(1, Ordering::Relaxed);
+                c.inflight_waiting.fetch_add(1, Ordering::Relaxed);
+                return Ok((c, sid, ev_rx, false));
+            }
+        }
+
+        // 第 2 步：若尚未达到连接池上限，立即无锁并行新建承载连接（1-RTT 捎带首包！）
+        let dialing_now = self.tcp_dialing.load(Ordering::Acquire);
+        if alive_count + dialing_now < max_pool || full_pick.is_none() {
+            self.tcp_dialing.fetch_add(1, Ordering::AcqRel);
+            let _dg = DialingGuard(&self.tcp_dialing);
+
+            let sid = 1u16;
+            let open_frame = open_builder(sid)?;
+            let (ev_tx, ev_rx) = mpsc::channel(STREAM_EVENT_CHAN_CAP);
+            let c = match self
+                .dial_new_tcp_carrier(Some((sid, open_frame, ev_tx)))
+                .await
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    self.record_err(&e);
+                    return Err(e);
+                }
+            };
+            self.tcp_carriers.write().await.push(Arc::clone(&c));
+            return Ok((c, sid, ev_rx, true));
+        }
+
+        // 第 3 步：连接池已满，直接负载均衡复用活跃流最少的热连接（无需等待新连接握手！）
+        if let Some(c) = full_pick {
+            if let Some(sid) = c.alloc_odd_stream_id() {
+                let (ev_tx, ev_rx) = mpsc::channel(STREAM_EVENT_CHAN_CAP);
+                c.streams
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(sid, ev_tx);
+                c.active_streams.fetch_add(1, Ordering::Relaxed);
+                c.inflight_waiting.fetch_add(1, Ordering::Relaxed);
+                return Ok((c, sid, ev_rx, false));
+            }
+        }
+
+        // 兜底新建
+        self.tcp_dialing.fetch_add(1, Ordering::AcqRel);
+        let _dg = DialingGuard(&self.tcp_dialing);
+        let sid = 1u16;
+        let open_frame = open_builder(sid)?;
+        let (ev_tx, ev_rx) = mpsc::channel(STREAM_EVENT_CHAN_CAP);
+        let c = self
+            .dial_new_tcp_carrier(Some((sid, open_frame, ev_tx)))
+            .await
+            .map_err(|e| {
+                self.record_err(&e);
+                e
+            })?;
+        self.tcp_carriers.write().await.push(Arc::clone(&c));
+        Ok((c, sid, ev_rx, true))
+    }
+
     async fn proxy_via_tcp_pool(
         self: &Arc<Self>,
         mut local_io: TcpStream,
@@ -350,77 +547,26 @@ impl VeilClientPool {
         initial_payload: &[u8],
     ) -> Result<(), String> {
         let mut shaper = StreamShaper::new(self.cfg.shaping, false);
+        let mut tmp_addr = Vec::with_capacity(32);
+        target.encode_into(&mut tmp_addr)?;
+        let raw_open_len = 6 + 2 + tmp_addr.len() + initial_payload.len();
+        let (pad_len, nodelay) = shaper.plan_open_padding(raw_open_len, initial_payload);
 
-        // 先尝试从池中选取一条低队列交互车道承载连接；若池为空则在新建 TLS 1.3 握手时直接 0-RTT 捎带首帧！
-        let (carrier, stream_id, rx_ev, opened_in_0rtt) =
-            match self.pick_existing_tcp_carrier(true).await {
-                Some(c) => {
-                    let Some(sid) = c.alloc_odd_stream_id() else {
-                        c.draining.store(true, Ordering::Release);
-                        return Box::pin(self.proxy_via_tcp_pool(local_io, target, initial_payload))
-                            .await;
-                    };
-                    let (ev_tx, ev_rx) = mpsc::channel(64);
-                    c.streams
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(sid, ev_tx);
-                    c.active_streams.fetch_add(1, Ordering::Relaxed);
-                    c.inflight_waiting.fetch_add(1, Ordering::Relaxed);
-                    (c, sid, ev_rx, false)
-                }
-                None => {
-                    let _dial_guard = self.tcp_dial_lock.lock().await;
-                    if let Some(c) = self.pick_existing_tcp_carrier(false).await {
-                        drop(_dial_guard);
-                        let sid = c.alloc_odd_stream_id().unwrap_or(1);
-                        let (ev_tx, ev_rx) = mpsc::channel(64);
-                        c.streams
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(sid, ev_tx);
-                        c.active_streams.fetch_add(1, Ordering::Relaxed);
-                        c.inflight_waiting.fetch_add(1, Ordering::Relaxed);
-                        (c, sid, ev_rx, false)
-                    } else {
-                        // 冷启动 0-RTT：构造首条 STREAM_OPEN (StreamID = 1)，随 ClientFinished 同一个 TCP 包发出！
-                        let sid = 1u16;
-                        let mut tmp_addr = Vec::with_capacity(32);
-                        target.encode_into(&mut tmp_addr)?;
-                        let raw_open_len = 6 + 2 + tmp_addr.len() + initial_payload.len();
-                        let (pad_len, nodelay) =
-                            shaper.plan_open_padding(raw_open_len, initial_payload);
-                        let open_frame = VeilFrame::stream_open(
-                            sid,
-                            DEFAULT_INIT_WINDOW_KB,
-                            &target,
-                            initial_payload,
-                            pad_len,
-                            nodelay,
-                        )?;
-                        let (ev_tx, ev_rx) = mpsc::channel(64);
-                        let c = match self
-                            .dial_new_tcp_carrier(Some((sid, open_frame, ev_tx)))
-                            .await
-                        {
-                            Ok(c) => c,
-                            Err(e) => {
-                                self.record_err(&e);
-                                return Err(e);
-                            }
-                        };
-                        self.tcp_carriers.write().await.push(Arc::clone(&c));
-                        drop(_dial_guard);
-                        (c, sid, ev_rx, true)
-                    }
-                }
-            };
+        let target_cl = target.clone();
+        let (carrier, stream_id, rx_ev, opened_in_1rtt) = self
+            .acquire_carrier_or_dial(|sid| {
+                VeilFrame::stream_open(
+                    sid,
+                    DEFAULT_INIT_WINDOW_KB,
+                    &target_cl,
+                    initial_payload,
+                    pad_len,
+                    nodelay,
+                )
+            })
+            .await?;
 
-        if !opened_in_0rtt {
-            let mut tmp_addr = Vec::with_capacity(32);
-            target.encode_into(&mut tmp_addr)?;
-            let raw_open_len = 6 + 2 + tmp_addr.len() + initial_payload.len();
-            let (pad_len, nodelay) = shaper.plan_open_padding(raw_open_len, initial_payload);
+        if !opened_in_1rtt {
             let open_frame = VeilFrame::stream_open(
                 stream_id,
                 DEFAULT_INIT_WINDOW_KB,
@@ -429,14 +575,19 @@ impl VeilClientPool {
                 pad_len,
                 nodelay,
             )?;
-            if carrier.tx.send(open_frame).await.is_err() {
+            if carrier
+                .tx
+                .send(CarrierOutCmd::Frame(open_frame))
+                .await
+                .is_err()
+            {
                 self.cleanup_stream_slot(&carrier, stream_id, true);
                 return Err("承载连接发送队列已关闭".to_string());
             }
         }
 
-        // 双向转发 + 流级信用窗口背压 + 大象流自动识别分舱
-        let send_credit = Arc::new(AtomicUsize::new((DEFAULT_INIT_WINDOW_KB as usize) * 1024));
+        let init_win_bytes = (DEFAULT_INIT_WINDOW_KB as usize) * 1024;
+        let send_credit = Arc::new(AtomicUsize::new(init_win_bytes));
         let credit_notify = Arc::new(Notify::new());
         let waiting_first_rx = Arc::new(AtomicBool::new(true));
         let stream_bytes = Arc::new(AtomicUsize::new(initial_payload.len()));
@@ -453,22 +604,23 @@ impl VeilClientPool {
         let dead_flag = Arc::clone(&carrier.dead);
 
         let uplink = async move {
-            let mut buf = slab_up.checkout(16384);
+            let mut buf = slab_up.checkout(32768);
             loop {
                 match l_read.read(&mut buf).await {
                     Ok(0) => {
-                        let _ = tx_up.send(VeilFrame::stream_fin(stream_id)).await;
+                        let _ = tx_up
+                            .send(CarrierOutCmd::Frame(VeilFrame::stream_fin(stream_id)))
+                            .await;
                         break;
                     }
                     Ok(n) => {
-                        // 流级背压等待：若对端接收信用耗尽则暂停读取本地套接字，防止内存堆积
                         while send_credit_up.load(Ordering::Acquire) == 0 {
                             if dead_flag.load(Ordering::Acquire) {
                                 slab_up.checkin(buf);
                                 return;
                             }
                             let _ = tokio::time::timeout(
-                                Duration::from_millis(200),
+                                Duration::from_millis(150),
                                 credit_notify_up.notified(),
                             )
                             .await;
@@ -487,14 +639,18 @@ impl VeilClientPool {
 
                         let shaped = shaper.shape_data(stream_id, &buf[..n], false);
                         for f in shaped.frames {
-                            if tx_up.send(f).await.is_err() {
+                            if tx_up.send(CarrierOutCmd::Frame(f)).await.is_err() {
                                 slab_up.checkin(buf);
                                 return;
                             }
                         }
                     }
                     Err(_) => {
-                        let _ = tx_up.send(VeilFrame::stream_rst(stream_id, 0x00)).await;
+                        let _ = tx_up
+                            .send(CarrierOutCmd::Frame(VeilFrame::stream_rst(
+                                stream_id, 0x00,
+                            )))
+                            .await;
                         break;
                     }
                 }
@@ -513,7 +669,8 @@ impl VeilClientPool {
         let downlink = async move {
             let mut rx_ev = rx_ev;
             let mut unacked_win: u32 = 0;
-            let win_batch_threshold: u32 = ((DEFAULT_INIT_WINDOW_KB as u32) * 1024) / 2;
+            // 每消费 256 KB 及时回发一次信用增量（总窗口 2MB，确保对端永远满速流水线发送不断档！）
+            let win_batch_threshold: u32 = 256 * 1024;
 
             while let Some(ev) = rx_ev.recv().await {
                 if waiting_flag_down.swap(false, Ordering::AcqRel) {
@@ -529,15 +686,23 @@ impl VeilClientPool {
                         total_carrier_down.fetch_add(clen as u64, Ordering::Relaxed);
 
                         if l_write.write_all(&chunk).await.is_err() {
-                            let _ = tx_win.send(VeilFrame::stream_rst(stream_id, 0x00)).await;
+                            let _ = tx_win
+                                .try_send(CarrierOutCmd::Frame(VeilFrame::stream_rst(
+                                    stream_id, 0x00,
+                                )));
                             break;
                         }
                         unacked_win = unacked_win.saturating_add(clen as u32);
                         if unacked_win >= win_batch_threshold {
-                            let _ = tx_win
-                                .send(VeilFrame::stream_window(stream_id, unacked_win))
-                                .await;
-                            unacked_win = 0;
+                            if tx_win
+                                .try_send(CarrierOutCmd::Frame(VeilFrame::stream_window(
+                                    stream_id,
+                                    unacked_win,
+                                )))
+                                .is_ok()
+                            {
+                                unacked_win = 0;
+                            }
                         }
                     }
                     DownlinkEvent::Window(inc) => {
@@ -548,13 +713,12 @@ impl VeilClientPool {
                         let _ = l_write.shutdown().await;
                         break;
                     }
-                    DownlinkEvent::Rst(_) => {
+                    DownlinkEvent::Rst => {
                         break;
                     }
                 }
             }
-            // 确保唤醒可能阻塞在背压上的 uplink
-            send_credit_down.fetch_add(1024 * 1024, Ordering::AcqRel);
+            send_credit_down.fetch_add(2 * 1024 * 1024, Ordering::AcqRel);
             credit_notify_down.notify_waiters();
         };
 
@@ -581,45 +745,12 @@ impl VeilClientPool {
         }
     }
 
-    async fn pick_existing_tcp_carrier(
-        &self,
-        prefer_fast_lane: bool,
-    ) -> Option<Arc<TcpCarrierHandle>> {
-        let mut guard = self.tcp_carriers.write().await;
-        // 顺手清理已完全排空退役或死掉的承载连接
-        guard.retain(|c| {
-            !c.dead.load(Ordering::Acquire)
-                && !(c.draining.load(Ordering::Acquire)
-                    && c.active_streams.load(Ordering::Relaxed) == 0)
-        });
-
-        let pick = guard
-            .iter()
-            .filter(|c| c.is_usable_for_new_stream(prefer_fast_lane))
-            .min_by_key(|c| c.active_streams.load(Ordering::Relaxed))
-            .cloned();
-
-        if pick.is_some() {
-            return pick;
-        }
-
-        // 若已达到连接池最大连接数上限，则放宽大象流分舱约束复用负载最低的连接
-        if prefer_fast_lane && guard.len() >= self.cfg.max_carriers.max(1) {
-            return guard
-                .iter()
-                .filter(|c| c.is_usable_for_new_stream(false))
-                .min_by_key(|c| c.active_streams.load(Ordering::Relaxed))
-                .cloned();
-        }
-        None
-    }
-
-    /// 新建一条 `H2-TCP` 拟态浏览器 TLS 1.3 承载连接（支持在 `ClientFinished` 同包捎带首个 `STREAM_OPEN`）
+    /// 新建一条 `H2-TCP` 拟态浏览器 TLS 1.3 承载连接（真正的 `1-RTT`：`ClientFinished + Veil-Preface + STREAM_OPEN` 同包合并发出！）
     async fn dial_new_tcp_carrier(
         &self,
         initial_open: Option<(u16, VeilFrame, mpsc::Sender<DownlinkEvent>)>,
     ) -> Result<Arc<TcpCarrierHandle>, String> {
-        let remote_addr = resolve_host_port(&self.cfg.server_host, self.cfg.server_port).await?;
+        let remote_addr = self.resolve_cached_server().await?;
         let tcp = connect_marked_tcp(remote_addr, self.cfg.so_mark, Duration::from_secs(6)).await?;
 
         let inner_aead = self.cfg.needs_inner_aead();
@@ -633,39 +764,6 @@ impl VeilClientPool {
             profile: self.cfg.shaping,
             keys: self.keys.clone(),
         };
-
-        // 先构造待在 ClientFinished 后紧随发出的应用层首包（因为 TLS Exporter 需在收到 ServerFinished 后才能算出，
-        // 为兼顾 TLS Exporter 绑定与 0-RTT 首飞，我们先完成 TLS 握手拿到 Exporter，再在单次 write_app_data 发出
-        // Veil-Preface + Initial STREAM_OPEN，依然保持 0 额外应用层握手 RTT！）
-        let mut tls_stream = tokio::time::timeout(
-            Duration::from_secs(8),
-            client_handshake_tls13(tcp, &tls_cfg, &[]),
-        )
-        .await
-        .map_err(|_| "SS-Veil TLS 1.3 握手超时".to_string())??;
-
-        let (c_verify, expected_s_verify) =
-            compute_exporter_verifiers(&self.keys.auth_key, &tls_stream.exporter_64);
-
-        let mut preface_and_open = Vec::with_capacity(512);
-        preface_and_open.extend_from_slice(&c_verify);
-        // CarrierMeta (8B): "SV" || max_streams(2B) || init_win_kb(2B) || flags(2B)
-        preface_and_open.extend_from_slice(b"SV");
-        preface_and_open.extend_from_slice(&(MAX_STREAMS_PER_CARRIER as u16).to_be_bytes());
-        preface_and_open.extend_from_slice(&DEFAULT_INIT_WINDOW_KB.to_be_bytes());
-        preface_and_open.extend_from_slice(&0u16.to_be_bytes());
-
-        let mut c2s_inner: Option<InnerAeadCipher> = None;
-        if inner_aead {
-            let mut c_salt = [0u8; 32];
-            rand::thread_rng().fill_bytes(&mut c_salt);
-            preface_and_open.extend_from_slice(&c_salt);
-            c2s_inner = Some(InnerAeadCipher::new(
-                "ss-veil-v1-inner-c2s",
-                &self.keys.auth_key,
-                &c_salt,
-            ));
-        }
 
         let streams_map: Arc<StdMutex<HashMap<u16, mpsc::Sender<DownlinkEvent>>>> =
             Arc::new(StdMutex::new(HashMap::new()));
@@ -687,34 +785,64 @@ impl VeilClientPool {
             open_frame.encode_into(&mut first_inner_frames);
         }
 
-        // Phase 0 连接首飞长度对齐浏览器 H2 Preface + HEADERS 分布
-        let target_preface = sample_preface_target_len(self.cfg.shaping);
-        if preface_and_open.len() + first_inner_frames.len() < target_preface {
-            let deficit = target_preface - (preface_and_open.len() + first_inner_frames.len());
-            VeilFrame::carrier_chaff(deficit.saturating_sub(6), false)
-                .encode_into(&mut first_inner_frames);
-        }
+        let auth_key = self.keys.auth_key;
+        let shaping_prof = self.cfg.shaping;
+        let mut c2s_inner_holder: Option<InnerAeadCipher> = None;
+        let mut first_flight_len = 0usize;
 
-        if let Some(cipher) = c2s_inner.as_mut() {
-            let enc = cipher.seal_chunk(&first_inner_frames);
-            preface_and_open.extend_from_slice(&enc);
-        } else {
-            preface_and_open.extend_from_slice(&first_inner_frames);
-        }
+        let tls_stream = tokio::time::timeout(
+            Duration::from_secs(8),
+            client_handshake_tls13_with_exporter(tcp, &tls_cfg, |exp64| {
+                let (c_verify, _) = compute_exporter_verifiers(&auth_key, exp64);
+                let mut preface_and_open = Vec::with_capacity(512 + first_inner_frames.len());
+                preface_and_open.extend_from_slice(&c_verify);
+                preface_and_open.extend_from_slice(b"SV");
+                preface_and_open.extend_from_slice(&(MAX_STREAMS_PER_CARRIER as u16).to_be_bytes());
+                preface_and_open.extend_from_slice(&DEFAULT_INIT_WINDOW_KB.to_be_bytes());
+                preface_and_open.extend_from_slice(&0u16.to_be_bytes());
 
-        tls_stream
-            .write_app_data(&preface_and_open)
-            .await
-            .map_err(|e| format!("发送 Veil-Preface 首飞数据失败: {e}"))?;
+                if inner_aead {
+                    let mut c_salt = [0u8; 32];
+                    rand::thread_rng().fill_bytes(&mut c_salt);
+                    preface_and_open.extend_from_slice(&c_salt);
+                    c2s_inner_holder = Some(InnerAeadCipher::new(
+                        "ss-veil-v1-inner-c2s",
+                        &auth_key,
+                        &c_salt,
+                    ));
+                }
 
-        let (tx, rx) = mpsc::channel::<VeilFrame>(256);
+                let target_preface = sample_preface_target_len(shaping_prof);
+                if preface_and_open.len() + first_inner_frames.len() < target_preface {
+                    let deficit =
+                        target_preface - (preface_and_open.len() + first_inner_frames.len());
+                    VeilFrame::carrier_chaff(deficit.saturating_sub(6), false)
+                        .encode_into(&mut first_inner_frames);
+                }
+
+                if let Some(cipher) = c2s_inner_holder.as_mut() {
+                    let enc = cipher.seal_chunk(&first_inner_frames);
+                    preface_and_open.extend_from_slice(&enc);
+                } else {
+                    preface_and_open.extend_from_slice(&first_inner_frames);
+                }
+                first_flight_len = preface_and_open.len();
+                preface_and_open
+            }),
+        )
+        .await
+        .map_err(|_| "SS-Veil TLS 1.3 握手超时".to_string())??;
+
+        let (_, expected_s_verify) =
+            compute_exporter_verifiers(&self.keys.auth_key, &tls_stream.exporter_64);
+
+        let (tx, rx) = mpsc::channel::<CarrierOutCmd>(1024);
         let mut rng = rand::thread_rng();
-        let soft_mb = rng.gen_range(24u64..=96u64);
+        let soft_mb = rng.gen_range(32u64..=128u64);
         let soft_secs = rng.gen_range(240u64..=720u64);
         let boot_epoch = Instant::now();
 
         let handle = Arc::new(TcpCarrierHandle {
-            id: self.carrier_seq.fetch_add(1, Ordering::Relaxed),
             tx: tx.clone(),
             streams: Arc::clone(&streams_map),
             udp_assocs: Arc::clone(&udp_map),
@@ -722,7 +850,7 @@ impl VeilClientPool {
             next_udp_id: AtomicU16::new(2),
             active_streams: Arc::clone(&active_streams),
             inflight_waiting: Arc::clone(&inflight_waiting),
-            total_bytes: Arc::new(AtomicU64::new(preface_and_open.len() as u64)),
+            total_bytes: Arc::new(AtomicU64::new(first_flight_len as u64)),
             soft_quota_bytes: soft_mb * 1024 * 1024,
             created_at: boot_epoch,
             soft_lifetime: Duration::from_secs(soft_secs),
@@ -733,34 +861,29 @@ impl VeilClientPool {
             boot_epoch,
         });
 
-        spawn_tcp_carrier_worker(
+        spawn_tcp_carrier_workers(
             Arc::clone(&handle),
             tls_stream,
             rx,
             self.keys.auth_key,
             expected_s_verify,
             inner_aead,
-            c2s_inner,
+            c2s_inner_holder,
         );
 
         Ok(handle)
     }
 
-    /// 获取或新建 `H3-QUIC` 承载连接（带 `EXPORTER-ss-veil-v1` + `BLAKE3` 隐式令牌双向认证）
     async fn obtain_quic_carrier(&self) -> Result<Arc<QuicCarrierHandle>, String> {
-        if let Some(existing) = self.quic_carrier.read().await.as_ref().cloned() {
-            if existing.is_usable() {
-                return Ok(existing);
-            }
+        if let Some(existing) = self.get_warm_quic().await {
+            return Ok(existing);
         }
         let _guard = self.quic_dial_lock.lock().await;
-        if let Some(existing) = self.quic_carrier.read().await.as_ref().cloned() {
-            if existing.is_usable() {
-                return Ok(existing);
-            }
+        if let Some(existing) = self.get_warm_quic().await {
+            return Ok(existing);
         }
 
-        let remote_addr = resolve_host_port(&self.cfg.server_host, self.cfg.server_port).await?;
+        let remote_addr = self.resolve_cached_server().await?;
         let std_udp = bind_marked_std_udp(remote_addr.is_ipv6(), self.cfg.so_mark)?;
 
         let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -793,8 +916,8 @@ impl VeilClientPool {
                 .try_into()
                 .expect("valid idle timeout"),
         ));
-        transport.datagram_receive_buffer_size(Some(256 * 1024));
-        transport.datagram_send_buffer_size(256 * 1024);
+        transport.datagram_receive_buffer_size(Some(512 * 1024));
+        transport.datagram_send_buffer_size(512 * 1024);
 
         let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));
         client_cfg.transport_config(Arc::new(transport));
@@ -813,7 +936,7 @@ impl VeilClientPool {
         let connecting = endpoint
             .connect(remote_addr, &sni)
             .map_err(|e| format!("发起 QUIC 连接失败: {e}"))?;
-        let conn = tokio::time::timeout(Duration::from_millis(1600), connecting)
+        let conn = tokio::time::timeout(Duration::from_millis(1200), connecting)
             .await
             .map_err(|_| "QUIC H3 握手超时".to_string())?
             .map_err(|e| format!("QUIC H3 握手失败: {e}"))?;
@@ -822,22 +945,17 @@ impl VeilClientPool {
         conn.export_keying_material(&mut exp64, b"EXPORTER-ss-veil-v1", b"")
             .map_err(|_| "导出 QUIC TLS Exporter 失败".to_string())?;
 
-        // 打开首条控制流完成 BLAKE3 隐式令牌认证与 ServerVerify 双向确认
         let (mut auth_tx, mut auth_rx) = conn
             .open_bi()
             .await
             .map_err(|e| format!("打开 QUIC 认证流失败: {e}"))?;
         let mut nonce = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut nonce);
-        let token = self.keys.seal_session_id(
-            &nonce,
-            &sni,
-            &exp64[0..32],
-            false,
-            self.cfg.shaping,
-        );
+        let token = self
+            .keys
+            .seal_session_id(&nonce, &sni, &exp64[0..32], false, self.cfg.shaping);
         let mut auth_msg = [0u8; 65];
-        auth_msg[0] = 0x56; // 'V' control preface magic
+        auth_msg[0] = 0x56;
         auth_msg[1..33].copy_from_slice(&nonce);
         auth_msg[33..65].copy_from_slice(&token);
         auth_tx
@@ -846,7 +964,7 @@ impl VeilClientPool {
             .map_err(|e| format!("发送 QUIC 认证令牌失败: {e}"))?;
 
         let mut s_reply = [0u8; 16];
-        tokio::time::timeout(Duration::from_millis(1500), auth_rx.read_exact(&mut s_reply))
+        tokio::time::timeout(Duration::from_millis(1200), auth_rx.read_exact(&mut s_reply))
             .await
             .map_err(|_| "等待服务端 QUIC 认证确认超时".to_string())?
             .map_err(|e| format!("读取服务端 QUIC 认证确认失败: {e}"))?;
@@ -868,8 +986,7 @@ impl VeilClientPool {
         Ok(handle)
     }
 
-    /// 绑定并运行本地 `127.0.0.1:<port>` SOCKS5 (TCP + UDP ASSOCIATE) + HTTP CONNECT 混合代理桥！
-    /// 返回 `(实际绑定的本地 SocketAddr, 优雅停止触发器)`。
+    /// 绑定并运行本地 `127.0.0.1:<port>` SOCKS5 (TCP + UDP ASSOCIATE) + HTTP CONNECT 混合代理桥
     pub async fn spawn_local_mixed_bridge(
         self: &Arc<Self>,
         bind_addr: SocketAddr,
@@ -881,6 +998,12 @@ impl VeilClientPool {
             .local_addr()
             .map_err(|e| format!("读取本地桥接地址失败: {e}"))?;
 
+        // 启动时异步预热 1 条连接（以及可选后台 QUIC 探测），让用户首次打开网页零握手等待！
+        self.trigger_prewarm_tcp();
+        if self.should_try_quic() {
+            self.trigger_background_quic_probe();
+        }
+
         let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
         let pool = Arc::clone(self);
 
@@ -890,6 +1013,7 @@ impl VeilClientPool {
                     _ = &mut stop_rx => break,
                     accepted = listener.accept() => {
                         let Ok((stream, _)) = accepted else { continue };
+                        let _ = stream.set_nodelay(true);
                         let p = Arc::clone(&pool);
                         tokio::spawn(async move {
                             let _ = handle_local_bridge_conn(p, stream).await;
@@ -903,16 +1027,22 @@ impl VeilClientPool {
     }
 }
 
-/// 驱动单条 `H2-TCP` 承载连接的全双工读写循环 + 按需死链活性探测（On-Demand DPD，空闲零心跳）
-fn spawn_tcp_carrier_worker(
+/// 彻底物理分离的全双工双协程承载架构：
+/// - **Reader 专属协程**：绝不进入 `tokio::select!`，零取消安全隐患，批量 64KB 解密无阻塞派发；
+/// - **Writer + DPD 专属协程**：批量合并最多 32KB 上行帧并执行空闲零心跳的按需死链探测。
+fn spawn_tcp_carrier_workers(
     handle: Arc<TcpCarrierHandle>,
-    mut tls_stream: Tls13Stream<TcpStream>,
-    mut rx_out: mpsc::Receiver<VeilFrame>,
+    tls_stream: Tls13Stream<TcpStream>,
+    mut rx_out: mpsc::Receiver<CarrierOutCmd>,
     auth_key: [u8; 32],
     expected_s_verify: [u8; 16],
     inner_aead: bool,
     mut c2s_inner: Option<InnerAeadCipher>,
 ) {
+    let (mut tls_reader, mut tls_writer) = tls_stream.into_split();
+
+    // 1. 专属无取消下行读取协程
+    let h_read = Arc::clone(&handle);
     tokio::spawn(async move {
         let mut decoder = FrameDecoder::new();
         let mut s2c_inner: Option<InnerAeadCipher> = None;
@@ -920,135 +1050,182 @@ fn spawn_tcp_carrier_worker(
         let mut verified_server_preface = false;
         let mut preface_accum = Vec::with_capacity(64);
 
-        let mut dpd_ticker = tokio::time::interval(Duration::from_millis(600));
-        dpd_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut probe_sent_at: Option<Instant> = None;
+        while let Ok(Some(mut chunk)) = tls_reader.read_app_data().await {
+            h_read
+                .last_rx_ms
+                .store(h_read.now_rel_ms(), Ordering::Release);
 
-        // 空闲关闭计时：完全无活跃流且闲置满随机 90..150s 时像真实浏览器一样优雅发 close_notify 关闭
+            if !verified_server_preface {
+                preface_accum.extend_from_slice(&chunk);
+                let needed = if inner_aead { 48 } else { 16 };
+                if preface_accum.len() < needed {
+                    continue;
+                }
+                let mut sv = [0u8; 16];
+                sv.copy_from_slice(&preface_accum[0..16]);
+                if !ct_eq_16(&sv, &expected_s_verify) {
+                    break;
+                }
+                if inner_aead {
+                    let mut s_salt = [0u8; 32];
+                    s_salt.copy_from_slice(&preface_accum[16..48]);
+                    s2c_inner = Some(InnerAeadCipher::new(
+                        "ss-veil-v1-inner-s2c",
+                        &auth_key,
+                        &s_salt,
+                    ));
+                }
+                verified_server_preface = true;
+                chunk = preface_accum.split_off(needed);
+                preface_accum.clear();
+            }
+
+            if !chunk.is_empty() {
+                if let Some(cipher) = s2c_inner.as_mut() {
+                    inner_rx_raw.extend_from_slice(&chunk);
+                    let mut ok = true;
+                    while inner_rx_raw.len() >= 2 {
+                        let clen =
+                            u16::from_be_bytes([inner_rx_raw[0], inner_rx_raw[1]]) as usize;
+                        if inner_rx_raw.len() < 2 + clen {
+                            break;
+                        }
+                        let hdr = [inner_rx_raw[0], inner_rx_raw[1]];
+                        let mut body: Vec<u8> = inner_rx_raw.drain(0..2 + clen).skip(2).collect();
+                        match cipher.open_chunk(hdr, &mut body) {
+                            Ok(plen) => decoder.feed(&body[..plen]),
+                            Err(()) => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !ok {
+                        break;
+                    }
+                } else {
+                    decoder.feed(&chunk);
+                }
+            }
+
+            let mut bad_frame = false;
+            loop {
+                match decoder.next_frame() {
+                    Ok(Some(frame)) => dispatch_client_downlink_frame(&h_read, frame),
+                    Ok(None) => break,
+                    Err(_) => {
+                        bad_frame = true;
+                        break;
+                    }
+                }
+            }
+            if bad_frame {
+                break;
+            }
+        }
+
+        if let Some(code) = tls_reader.take_fatal_alert() {
+            let _ = h_read.tx.try_send(CarrierOutCmd::FatalAlert(code));
+        } else {
+            let _ = h_read.tx.try_send(CarrierOutCmd::CloseReaderEof);
+        }
+        teardown_carrier_state(&h_read);
+    });
+
+    // 2. 专属上行批量写入 + 按需死链探测协程
+    let h_write = Arc::clone(&handle);
+    tokio::spawn(async move {
+        let mut dpd_ticker = tokio::time::interval(Duration::from_millis(800));
+        dpd_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut probe_sent_at: Option<(Instant, u64)> = None;
+
         let idle_limit = Duration::from_secs(rand::thread_rng().gen_range(90..=150));
         let mut last_activity = Instant::now();
+        let mut batch_bytes = Vec::with_capacity(32768);
 
         loop {
             tokio::select! {
                 biased;
 
-                // 1. 下行读取与帧分发
-                in_res = tls_stream.read_app_data() => {
-                    let Ok(Some(mut chunk)) = in_res else {
-                        break;
-                    };
-                    last_activity = Instant::now();
-                    handle.last_rx_ms.store(handle.now_rel_ms(), Ordering::Release);
-                    probe_sent_at = None;
-
-                    if !verified_server_preface {
-                        preface_accum.extend_from_slice(&chunk);
-                        let needed = if inner_aead { 48 } else { 16 };
-                        if preface_accum.len() < needed {
-                            continue;
-                        }
-                        let mut sv = [0u8; 16];
-                        sv.copy_from_slice(&preface_accum[0..16]);
-                        if !ct_eq_16(&sv, &expected_s_verify) {
+                cmd_opt = rx_out.recv() => {
+                    let Some(cmd) = cmd_opt else { break };
+                    match cmd {
+                        CarrierOutCmd::FatalAlert(code) => {
+                            let _ = tls_writer.send_plain_alert(code).await;
                             break;
                         }
-                        if inner_aead {
-                            let mut s_salt = [0u8; 32];
-                            s_salt.copy_from_slice(&preface_accum[16..48]);
-                            s2c_inner = Some(InnerAeadCipher::new(
-                                "ss-veil-v1-inner-s2c",
-                                &auth_key,
-                                &s_salt,
-                            ));
-                        }
-                        verified_server_preface = true;
-                        chunk = preface_accum.split_off(needed);
-                        preface_accum.clear();
-                    }
+                        CarrierOutCmd::CloseReaderEof => break,
+                        CarrierOutCmd::Frame(first_frame) => {
+                            last_activity = Instant::now();
+                            batch_bytes.clear();
+                            first_frame.encode_into(&mut batch_bytes);
 
-                    if !chunk.is_empty() {
-                        if let Some(cipher) = s2c_inner.as_mut() {
-                            inner_rx_raw.extend_from_slice(&chunk);
-                            let mut ok = true;
-                            while inner_rx_raw.len() >= 2 {
-                                let clen = u16::from_be_bytes([inner_rx_raw[0], inner_rx_raw[1]]) as usize;
-                                if inner_rx_raw.len() < 2 + clen {
-                                    break;
-                                }
-                                let hdr = [inner_rx_raw[0], inner_rx_raw[1]];
-                                let mut body: Vec<u8> = inner_rx_raw.drain(0..2 + clen).skip(2).collect();
-                                match cipher.open_chunk(hdr, &mut body) {
-                                    Ok(plen) => decoder.feed(&body[..plen]),
-                                    Err(()) => {
-                                        ok = false;
+                            let mut force_close = false;
+                            while batch_bytes.len() < 32768 {
+                                match rx_out.try_recv() {
+                                    Ok(CarrierOutCmd::Frame(nf)) => nf.encode_into(&mut batch_bytes),
+                                    Ok(CarrierOutCmd::FatalAlert(code)) => {
+                                        let _ = tls_writer.send_plain_alert(code).await;
+                                        force_close = true;
                                         break;
                                     }
+                                    Ok(CarrierOutCmd::CloseReaderEof) => {
+                                        force_close = true;
+                                        break;
+                                    }
+                                    Err(_) => break,
                                 }
                             }
-                            if !ok {
+                            if force_close {
                                 break;
                             }
-                        } else {
-                            decoder.feed(&chunk);
-                        }
-                    }
 
-                    while let Ok(Some(frame)) = decoder.next_frame() {
-                        dispatch_client_downlink_frame(&handle, frame).await;
+                            let out_slice = if let Some(cipher) = c2s_inner.as_mut() {
+                                let enc = cipher.seal_chunk(&batch_bytes);
+                                tls_writer.write_app_data(&enc).await
+                            } else {
+                                tls_writer.write_app_data(&batch_bytes).await
+                            };
+                            if out_slice.is_err() {
+                                break;
+                            }
+                        }
                     }
                 }
 
-                // 2. 上行批量合并写入（减少系统调用与小 TLS 记录开销）
-                Some(first_frame) = rx_out.recv() => {
-                    last_activity = Instant::now();
-                    let mut batch_bytes = Vec::with_capacity(4096);
-                    first_frame.encode_into(&mut batch_bytes);
-                    while batch_bytes.len() < 16384 {
-                        match rx_out.try_recv() {
-                            Ok(next_f) => next_f.encode_into(&mut batch_bytes),
-                            Err(_) => break,
-                        }
-                    }
-                    let wire_payload = if let Some(cipher) = c2s_inner.as_mut() {
-                        cipher.seal_chunk(&batch_bytes)
-                    } else {
-                        batch_bytes
-                    };
-                    if tls_stream.write_app_data(&wire_payload).await.is_err() {
+                _ = dpd_ticker.tick() => {
+                    if h_write.dead.load(Ordering::Acquire) {
                         break;
                     }
-                }
-
-                // 3. 按需死链活性探测（仅当存在挂起待响应请求时触发，纯空闲期绝不发任何心跳！）
-                _ = dpd_ticker.tick() => {
-                    let active = handle.active_streams.load(Ordering::Relaxed);
-                    let waiting = handle.inflight_waiting.load(Ordering::Relaxed);
+                    let active = h_write.active_streams.load(Ordering::Relaxed);
+                    let waiting = h_write.inflight_waiting.load(Ordering::Relaxed);
 
                     if active == 0 && last_activity.elapsed() >= idle_limit {
-                        handle.draining.store(true, Ordering::Release);
-                        let _ = tls_stream.send_close_notify().await;
+                        h_write.draining.store(true, Ordering::Release);
+                        let _ = tls_writer.send_close_notify().await;
                         break;
                     }
 
-                    if let Some(sent_t) = probe_sent_at {
-                        if sent_t.elapsed() >= Duration::from_millis(1300) {
-                            // 按需探测超时未获响应 -> 立即裁定死链并驱逐！
+                    let cur_last_rx = h_write.last_rx_ms.load(Ordering::Acquire);
+                    if let Some((sent_t, rx_before_probe)) = probe_sent_at {
+                        if cur_last_rx > rx_before_probe || waiting == 0 {
+                            probe_sent_at = None;
+                        } else if sent_t.elapsed() >= Duration::from_millis(1600) {
                             break;
                         }
                     } else if waiting > 0 {
-                        let last_rx = handle.last_rx_ms.load(Ordering::Acquire);
-                        let silent_ms = handle.now_rel_ms().saturating_sub(last_rx);
-                        if silent_ms >= 1800 {
-                            handle.draining.store(true, Ordering::Release);
-                            probe_sent_at = Some(Instant::now());
-                            let chaff_len = rand::thread_rng().gen_range(64..=240);
+                        let silent_ms = h_write.now_rel_ms().saturating_sub(cur_last_rx);
+                        if silent_ms >= 2200 {
+                            h_write.draining.store(true, Ordering::Release);
+                            probe_sent_at = Some((Instant::now(), cur_last_rx));
+                            let chaff_len = rand::thread_rng().gen_range(64..=200);
                             let probe = VeilFrame::carrier_chaff(chaff_len, true).to_bytes();
-                            let out = if let Some(cipher) = c2s_inner.as_mut() {
-                                cipher.seal_chunk(&probe)
+                            let res = if let Some(cipher) = c2s_inner.as_mut() {
+                                tls_writer.write_app_data(&cipher.seal_chunk(&probe)).await
                             } else {
-                                probe
+                                tls_writer.write_app_data(&probe).await
                             };
-                            if tls_stream.write_app_data(&out).await.is_err() {
+                            if res.is_err() {
                                 break;
                             }
                         }
@@ -1056,24 +1233,27 @@ fn spawn_tcp_carrier_worker(
                 }
             }
         }
-
-        // 退出清理：广播关闭所有残留子流通道，避免本地请求无限挂起
-        handle.dead.store(true, Ordering::Release);
-        handle.draining.store(true, Ordering::Release);
-        handle
-            .streams
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        handle
-            .udp_assocs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        teardown_carrier_state(&h_write);
     });
 }
 
-async fn dispatch_client_downlink_frame(handle: &Arc<TcpCarrierHandle>, frame: VeilFrame) {
+fn teardown_carrier_state(handle: &Arc<TcpCarrierHandle>) {
+    handle.dead.store(true, Ordering::Release);
+    handle.draining.store(true, Ordering::Release);
+    handle
+        .streams
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    handle
+        .udp_assocs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
+/// 无阻塞下行帧派发（绝不 `.await` 在单个慢子流上，保障同连接其他子流零队头反压！）
+fn dispatch_client_downlink_frame(handle: &Arc<TcpCarrierHandle>, frame: VeilFrame) {
     match frame.frame_type {
         FRAME_STREAM_DATA => {
             let fin = (frame.flags & FLAG_FIN) != 0;
@@ -1084,11 +1264,21 @@ async fn dispatch_client_downlink_frame(handle: &Arc<TcpCarrierHandle>, frame: V
                 .get(&frame.stream_id)
                 .cloned();
             if let Some(tx) = tx_opt {
-                if !frame.payload.is_empty() {
-                    let _ = tx.send(DownlinkEvent::Data(frame.payload)).await;
+                if !frame.payload.is_empty() && tx.try_send(DownlinkEvent::Data(frame.payload)).is_err() {
+                    // 子流通道溢出或已关闭：仅重置该子流，不影响其他活跃流
+                    handle
+                        .streams
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&frame.stream_id);
+                    let _ = handle.tx.try_send(CarrierOutCmd::Frame(VeilFrame::stream_rst(
+                        frame.stream_id,
+                        0x00,
+                    )));
+                    return;
                 }
                 if fin {
-                    let _ = tx.send(DownlinkEvent::Fin).await;
+                    let _ = tx.try_send(DownlinkEvent::Fin);
                 }
             }
         }
@@ -1100,18 +1290,17 @@ async fn dispatch_client_downlink_frame(handle: &Arc<TcpCarrierHandle>, frame: V
                 .get(&frame.stream_id)
                 .cloned();
             if let Some(tx) = tx_opt {
-                let _ = tx.send(DownlinkEvent::Fin).await;
+                let _ = tx.try_send(DownlinkEvent::Fin);
             }
         }
         FRAME_STREAM_RST => {
-            let code = frame.payload.first().copied().unwrap_or(0);
             let tx_opt = handle
                 .streams
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&frame.stream_id);
             if let Some(tx) = tx_opt {
-                let _ = tx.send(DownlinkEvent::Rst(code)).await;
+                let _ = tx.try_send(DownlinkEvent::Rst);
             }
         }
         FRAME_STREAM_WINDOW => {
@@ -1129,7 +1318,7 @@ async fn dispatch_client_downlink_frame(handle: &Arc<TcpCarrierHandle>, frame: V
                     .get(&frame.stream_id)
                     .cloned();
                 if let Some(tx) = tx_opt {
-                    let _ = tx.send(DownlinkEvent::Window(inc)).await;
+                    let _ = tx.try_send(DownlinkEvent::Window(inc));
                 }
             }
         }
@@ -1151,8 +1340,10 @@ async fn dispatch_client_downlink_frame(handle: &Arc<TcpCarrierHandle>, frame: V
         }
         FRAME_CARRIER_CHAFF => {
             if (frame.flags & FLAG_ACK_REQ) != 0 {
-                let len = rand::thread_rng().gen_range(64..=320);
-                let _ = handle.tx.try_send(VeilFrame::carrier_chaff(len, false));
+                let len = rand::thread_rng().gen_range(64..=256);
+                let _ = handle
+                    .tx
+                    .try_send(CarrierOutCmd::Frame(VeilFrame::carrier_chaff(len, false)));
             }
         }
         _ => {}
@@ -1190,7 +1381,6 @@ async fn handle_socks5_inbound(pool: Arc<VeilClientPool>, mut stream: TcpStream)
         .read_exact(&mut methods)
         .await
         .map_err(|e| format!("SOCKS5 方法读取失败: {e}"))?;
-    // 回复无需认证 (0x05 0x00)
     stream
         .write_all(&[0x05, 0x00])
         .await
@@ -1210,16 +1400,15 @@ async fn handle_socks5_inbound(pool: Arc<VeilClientPool>, mut stream: TcpStream)
 
     match cmd {
         0x01 => {
-            // TCP CONNECT
             stream
                 .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                 .await
                 .map_err(|e| format!("SOCKS5 CONNECT 应答失败: {e}"))?;
 
-            // 尝试非阻塞微等 1ms 嗅探首包应用数据（如浏览器 TLS ClientHello 或 HTTP 请求），以激活 0-RTT 捎带！
-            let mut init_buf = [0u8; 4096];
+            // 微等本机回环首包应用数据（数据一到立即返回，通常 <0.1ms），保证内层 ClientHello 随 STREAM_OPEN 0-RTT 同包发出！
+            let mut init_buf = [0u8; 8192];
             let init_len = match tokio::time::timeout(
-                Duration::from_millis(2),
+                Duration::from_millis(4),
                 stream.read(&mut init_buf),
             )
             .await
@@ -1231,10 +1420,7 @@ async fn handle_socks5_inbound(pool: Arc<VeilClientPool>, mut stream: TcpStream)
             pool.proxy_tcp_stream(stream, target, &init_buf[..init_len])
                 .await
         }
-        0x03 => {
-            // SOCKS5 UDP ASSOCIATE（供 Xray-core 转发 DNS / QUIC / 游戏 Full-Cone UDP 流量！）
-            handle_socks5_udp_associate(pool, stream).await
-        }
+        0x03 => handle_socks5_udp_associate(pool, stream).await,
         _ => {
             let _ = stream
                 .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
@@ -1264,28 +1450,34 @@ async fn handle_socks5_udp_associate(
         .await
         .map_err(|e| format!("回复 UDP Associate 失败: {e}"))?;
 
-    // 若 H3-QUIC 可用则走 RFC 9221 零重传延迟原生 Datagram；否则无缝回退走 H2-TCP 压缩头部 UDP_ASSOC_DATA 帧！
-    if pool.should_try_quic() {
-        if let Ok(qc) = pool.obtain_quic_carrier().await {
-            if qc.conn.max_datagram_size().is_some() {
-                pool.on_quic_success();
-                return drive_quic_udp_associate(tcp_ctrl, udp_sock, qc).await;
-            }
+    if let Some(qc) = pool.get_warm_quic().await {
+        if qc.conn.max_datagram_size().is_some() {
+            return drive_quic_udp_associate(tcp_ctrl, udp_sock, qc).await;
         }
     }
 
-    // H2-TCP 压缩头部 UDP 封装回退路径
-    let carrier = match pool.pick_existing_tcp_carrier(true).await {
-        Some(c) => c,
-        None => {
-            let _g = pool.tcp_dial_lock.lock().await;
-            let c = pool.dial_new_tcp_carrier(None).await?;
-            pool.tcp_carriers.write().await.push(Arc::clone(&c));
-            c
+    let carrier = {
+        let existing = pool
+            .tcp_carriers
+            .read()
+            .await
+            .iter()
+            .filter(|c| c.is_usable(false, MAX_STREAMS_PER_CARRIER))
+            .min_by_key(|c| c.active_streams.load(Ordering::Relaxed))
+            .cloned();
+        match existing {
+            Some(c) => c,
+            None => {
+                pool.tcp_dialing.fetch_add(1, Ordering::AcqRel);
+                let _dg = DialingGuard(&pool.tcp_dialing);
+                let c = pool.dial_new_tcp_carrier(None).await?;
+                pool.tcp_carriers.write().await.push(Arc::clone(&c));
+                c
+            }
         }
     };
     let assoc_id = carrier.next_udp_id.fetch_add(2, Ordering::Relaxed);
-    let (u_tx, mut u_rx) = mpsc::channel::<(Option<TargetAddr>, Vec<u8>)>(128);
+    let (u_tx, mut u_rx) = mpsc::channel::<(Option<TargetAddr>, Vec<u8>)>(256);
     carrier
         .udp_assocs
         .lock()
@@ -1300,7 +1492,6 @@ async fn handle_socks5_udp_associate(
 
     loop {
         tokio::select! {
-            // SOCKS5 规范：控制 TCP 连接一旦断开，立即回收 UDP 关联
             n = tcp_ctrl.read(&mut ctrl_buf) => {
                 match n {
                     Ok(0) | Err(_) => break,
@@ -1311,7 +1502,6 @@ async fn handle_socks5_udp_associate(
                 let Ok((n, src)) = res else { break };
                 client_udp_peer = Some(src);
                 if let Ok((dst, payload)) = parse_socks5_udp_packet(&ubuf[..n]) {
-                    // 压缩头部优化：连续发往同一目标的后续 UDP 包自动省略目标地址头！
                     let send_addr = if last_up_target.as_ref() == Some(&dst) {
                         None
                     } else {
@@ -1324,7 +1514,7 @@ async fn handle_socks5_udp_associate(
                         0
                     };
                     if let Ok(frame) = VeilFrame::udp_datagram(assoc_id, send_addr, payload, pad) {
-                        if carrier.tx.send(frame).await.is_err() {
+                        if carrier.tx.send(CarrierOutCmd::Frame(frame)).await.is_err() {
                             break;
                         }
                     }
@@ -1375,7 +1565,7 @@ async fn drive_quic_udp_associate(
                 if let Ok((dst, payload)) = parse_socks5_udp_packet(&ubuf[..n]) {
                     let mut dg = Vec::with_capacity(28 + payload.len());
                     dg.extend_from_slice(&assoc_id.to_be_bytes());
-                    dg.push(0x01); // QUIC 不可靠数据报无序到达，每包显式携带紧凑目标地址确保乱序安全
+                    dg.push(0x01);
                     if dst.encode_into(&mut dg).is_ok() {
                         last_target = Some(dst);
                         dg.extend_from_slice(payload);
@@ -1440,21 +1630,17 @@ async fn handle_http_proxy_inbound(pool: Arc<VeilClientPool>, mut stream: TcpStr
 
         let mut leftover = req_buf[hdr_end..].to_vec();
         if leftover.is_empty() {
-            let mut peek_init = [0u8; 4096];
+            let mut peek_init = [0u8; 8192];
             if let Ok(Ok(n)) =
-                tokio::time::timeout(Duration::from_millis(2), stream.read(&mut peek_init)).await
+                tokio::time::timeout(Duration::from_millis(4), stream.read(&mut peek_init)).await
             {
                 if n > 0 {
                     leftover.extend_from_slice(&peek_init[..n]);
                 }
             }
         }
-        if let Err(e) = pool.proxy_tcp_stream(stream, target, &leftover).await {
-            return Err(e);
-        }
-        Ok(())
+        pool.proxy_tcp_stream(stream, target, &leftover).await
     } else {
-        // 标准明文 HTTP 代理请求 (如 GET http://www.gstatic.com/generate_204 HTTP/1.1)
         let parsed = url::Url::parse(uri_part)
             .map_err(|e| format!("无效的 HTTP 代理 URL: {e}"))?;
         let host = parsed
@@ -1486,10 +1672,7 @@ async fn handle_http_proxy_inbound(pool: Arc<VeilClientPool>, mut stream: TcpStr
         let mut init_payload = rebuilt.into_bytes();
         init_payload.extend_from_slice(&req_buf[hdr_end..]);
 
-        if let Err(e) = pool.proxy_tcp_stream(stream, target, &init_payload).await {
-            return Err(e);
-        }
-        Ok(())
+        pool.proxy_tcp_stream(stream, target, &init_payload).await
     }
 }
 
@@ -1566,7 +1749,6 @@ async fn read_socks5_addr(stream: &mut TcpStream, atyp: u8) -> Result<TargetAddr
 }
 
 fn parse_socks5_udp_packet(pkt: &[u8]) -> Result<(TargetAddr, &[u8]), String> {
-    // SOCKS5 UDP 头: [RSV(2B)=0x0000][FRAG(1B)=0x00][ATYP][DST.ADDR][DST.PORT][DATA]
     if pkt.len() < 4 || pkt[2] != 0x00 {
         return Err("不支持分片或过短的 SOCKS5 UDP 包".to_string());
     }

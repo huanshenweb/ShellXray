@@ -12,9 +12,9 @@ use crate::ssveil::crypto::ShapingProfile;
 use crate::ssveil::wire::{VeilFrame, MAX_FRAME_PADDING, MAX_FRAME_PAYLOAD};
 use rand::Rng;
 
-const PHASE1_PACKET_LIMIT: u32 = 8;
-const PHASE1_BYTE_LIMIT: usize = 16 * 1024;
-const BULK_THRESHOLD_BYTES: usize = 32 * 1024;
+const PHASE1_PACKET_LIMIT: u32 = 4;
+const PHASE1_BYTE_LIMIT: usize = 8 * 1024;
+const BULK_THRESHOLD_BYTES: usize = 16 * 1024;
 
 const HANDSHAKE_BUCKETS: [usize; 6] = [416, 640, 896, 1184, 1408, 1664];
 const INTERACTIVE_BUCKETS: [usize; 4] = [96, 128, 160, 224];
@@ -178,13 +178,13 @@ impl StreamShaper {
                     ));
                     offset += slice_len;
                 }
-                if self.profile == ShapingProfile::Stealth || rng.gen_bool(0.35) {
-                    frames.push(VeilFrame::carrier_chaff(rng.gen_range(72..=280), false));
+                if self.profile == ShapingProfile::Stealth {
+                    frames.push(VeilFrame::carrier_chaff(rng.gen_range(72..=240), false));
                 }
-                let jitter = rng.gen_range(150..=1100);
                 return ShapedOutput {
                     frames,
-                    jitter_micros: jitter,
+                    // 仅靠不规则记录尺寸切分即可彻底消除 TLS-in-TLS 长度特征，不休眠阻塞下行读取线程
+                    jitter_micros: 0,
                 };
             }
 

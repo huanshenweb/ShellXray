@@ -28,8 +28,14 @@ pub const MAX_FRAME_PAYLOAD: usize = 32 * 1024;
 /// 单帧最大附加填充 (4 KB)
 pub const MAX_FRAME_PADDING: usize = 4 * 1024;
 
-/// 默认初始流级接收信用窗口 (2048 KB = 2 MB，保障 150ms+ 跨境高 BDP 链路单流即可跑满百兆以上带宽)
+/// 默认初始流级接收信用窗口 (2048 KB = 2 MB，冷启动低内存占用，高速流将按 BDP 自动倍增扩容)
 pub const DEFAULT_INIT_WINDOW_KB: u16 = 2048;
+
+/// 高速大流自适应 BDP 窗口上限 (16 MB：在 250ms 跨洋高延迟链路上单流理论上限达 512 Mbps，150ms 达 850+ Mbps)
+pub const MAX_AUTO_WINDOW_BYTES: usize = 16 * 1024 * 1024;
+
+/// 承载连接数据帧出站浅队列深度（8 帧：消除应用层队列堆积导致的队头阻塞，同时保持单核高吞吐）
+pub const CARRIER_DATA_QUEUE_CAP: usize = 8;
 
 /// 兼容 Shadowsocks 规范的目标地址 (`[ATYP][DST.ADDR][DST.PORT]`)
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -283,6 +289,15 @@ impl VeilFrame {
         }
     }
 
+    pub fn parse_carrier_goaway(payload: &[u8]) -> Option<(u16, u8)> {
+        if payload.len() < 2 {
+            return None;
+        }
+        let last_sid = u16::from_be_bytes([payload[0], payload[1]]);
+        let reason = payload.get(2).copied().unwrap_or(0);
+        Some((last_sid, reason))
+    }
+
     pub fn carrier_chaff(chaff_bytes: usize, ack_req: bool) -> Self {
         let len = chaff_bytes.min(MAX_FRAME_PADDING);
         Self {
@@ -480,6 +495,100 @@ impl BoundedSlabPool {
                     g.push(buf);
                 }
             }
+        }
+    }
+}
+
+/// 判断 `TcpListener::accept()` 错误是否属于单个客户端瞬态断连（无需 sleep 退避）；
+/// 若返回 `false`（如 `EMFILE` / `ENFILE` / `ENOMEM` 资源耗尽），调用方必须 `sleep` 退避以免占满 CPU 忙等。
+pub fn is_transient_accept_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::WouldBlock
+    )
+}
+
+/// 为 `SS-Veil` 承载 TCP 套接字统一配置低延迟、死链保活、内核未发送队列水位与 BBR 拥塞控制：
+/// - `TCP_NODELAY = 1`
+/// - `SO_KEEPALIVE = 1`（Linux: `keepidle=45s, keepintvl=15s, keepcnt=3`，兜底纯空闲期死连接回收）
+/// - `TCP_USER_TIMEOUT = 18000ms`（Linux: 已发数据 18 秒无 ACK 即由内核快速判定黑洞断开）
+/// - `TCP_NOTSENT_LOWAT = 131072`（Linux: 限制内核发送缓冲中未发出的积压字节 <= 128KB，消除内核层队头阻塞）
+/// - `TCP_CONGESTION = "bbr"`（Linux best-effort: 内核已加载 `tcp_bbr` 时显式启用 BBR 拥塞控制）
+pub fn configure_carrier_tcp_socket(stream: &tokio::net::TcpStream) {
+    let _ = stream.set_nodelay(true);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let fd = stream.as_raw_fd();
+        let one: libc::c_int = 1;
+        unsafe {
+            let _ = libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_KEEPALIVE,
+                &one as *const _ as *const libc::c_void,
+                std::mem::size_of_val(&one) as libc::socklen_t,
+            );
+        }
+
+        #[cfg(target_os = "linux")]
+        unsafe {
+            let idle: libc::c_int = 45;
+            let intvl: libc::c_int = 15;
+            let cnt: libc::c_int = 3;
+            let user_timeout_ms: libc::c_int = 18_000;
+            // <linux/tcp.h> TCP_NOTSENT_LOWAT = 25 (全架构通用)
+            const TCP_NOTSENT_LOWAT_OPT: libc::c_int = 25;
+            let notsent_lowat: libc::c_int = 128 * 1024;
+
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPIDLE,
+                &idle as *const _ as *const libc::c_void,
+                std::mem::size_of_val(&idle) as libc::socklen_t,
+            );
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPINTVL,
+                &intvl as *const _ as *const libc::c_void,
+                std::mem::size_of_val(&intvl) as libc::socklen_t,
+            );
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPCNT,
+                &cnt as *const _ as *const libc::c_void,
+                std::mem::size_of_val(&cnt) as libc::socklen_t,
+            );
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_USER_TIMEOUT,
+                &user_timeout_ms as *const _ as *const libc::c_void,
+                std::mem::size_of_val(&user_timeout_ms) as libc::socklen_t,
+            );
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                TCP_NOTSENT_LOWAT_OPT,
+                &notsent_lowat as *const _ as *const libc::c_void,
+                std::mem::size_of_val(&notsent_lowat) as libc::socklen_t,
+            );
+            let bbr = b"bbr";
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_CONGESTION,
+                bbr.as_ptr() as *const libc::c_void,
+                bbr.len() as libc::socklen_t,
+            );
         }
     }
 }

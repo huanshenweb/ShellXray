@@ -1,10 +1,11 @@
-//! `SS-Veil` 高吞吐全双工客户端核心引擎：
+//! `SS-Veil` 高吞吐低延迟全双工客户端核心引擎：
 //! - 读写物理分离（`Tls13ReadHalf` / `Tls13WriteHalf` 独立双协程 + 64KB 批量预读），彻底消除 `select!` 取消断流；
-//! - 无锁并行扩池（`SOFT_STREAMS_PER_CARRIER = 3`，并发突发时自动并行建立多条 TCP BBR 承载连接，叠加初始拥塞窗口，
-//!   连接热身完成后新请求 `0-RTT` 秒开，兼顾 VLESS 的多连接爆发力与 H2 连接池的零握手延迟）；
+//! - 8 帧浅数据队列 + 独立高优控制帧通道，彻底消除大流下载期间的应用层队列堆积（队头阻塞），同时由套接字显式配置
+//!   Linux `TCP_CONGESTION="bbr"`、`TCP_NOTSENT_LOWAT=128KB`、`TCP_USER_TIMEOUT=18s` 与 `SO_KEEPALIVE`；
+//! - 抗拨号风暴连接池（`SOFT_STREAMS_PER_CARRIER = 16` + 冷启动握手合并 + 后台异步单路扩容），并发突发 `0` 额外握手风暴；
 //! - 真正的 `1-RTT` 握手捎带首飞（`ClientFinished + Veil-Preface + STREAM_OPEN` 单次系统调用合并发出）；
-//! - 零阻塞后台 `H3-QUIC` Happy-Eyeballs 探测（UDP 被阻断时前台请求 `0 ms` 零等待直走 `H2-TCP`）；
-//! - `2 MB` 高 BDP 流级信用窗口与无阻塞下行分发。
+//! - 零误判可恢复按需 DPD（基于最新请求等待锚点 + 可自动恢复的 `suspect` 标记，绝不误毒化 `draining`）与异常断流本地连接秒关；
+//! - 按字节窗口约束的无界子流事件通道（彻底兼容小包慢消费者）+ `2 MB -> 16 MB` 自适应 BDP 动态窗口扩容。
 
 use crate::ssveil::crypto::{
     compute_exporter_verifiers, ct_eq_16, parse_credential_pair, ClientKeyMaterial,
@@ -15,10 +16,11 @@ use crate::ssveil::tls13::{
     client_handshake_tls13_with_exporter, ClientTls13Config, Tls13Stream, VeilDeployMode,
 };
 use crate::ssveil::wire::{
-    BoundedSlabPool, FrameDecoder, TargetAddr, VeilFrame, ATYP_DOMAIN, ATYP_IPV4, ATYP_IPV6,
+    configure_carrier_tcp_socket, is_transient_accept_error, BoundedSlabPool, FrameDecoder,
+    TargetAddr, VeilFrame, ATYP_DOMAIN, ATYP_IPV4, ATYP_IPV6, CARRIER_DATA_QUEUE_CAP,
     DEFAULT_INIT_WINDOW_KB, FLAG_ACK_REQ, FLAG_FIN, FRAME_CARRIER_CHAFF, FRAME_CARRIER_GOAWAY,
     FRAME_STREAM_DATA, FRAME_STREAM_FIN, FRAME_STREAM_RST, FRAME_STREAM_WINDOW,
-    FRAME_UDP_ASSOC_DATA,
+    FRAME_UDP_ASSOC_DATA, MAX_AUTO_WINDOW_BYTES,
 };
 use rand::{Rng, RngCore};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -36,12 +38,10 @@ use tokio::sync::{mpsc, oneshot, Mutex, Notify, RwLock};
 
 /// 大象流判定阈值：单子流累计超过 512 KB 后将该承载连接标记为大流量车道
 const ELEPHANT_FLOW_BYTES: usize = 512 * 1024;
-/// 软并发扩池阈值：当现有连接活跃流均 >= 3 且总连接数未达上限时，自动并行开启新承载连接以叠加 TCP 拥塞窗口
-const SOFT_STREAMS_PER_CARRIER: usize = 3;
+/// 软并发扩池阈值：单承载连接并发 < 16 条流时直接 0-RTT 复用，避免并发突发触发拨号风暴
+const SOFT_STREAMS_PER_CARRIER: usize = 16;
 /// 单条承载连接最大并发子流上限
-const MAX_STREAMS_PER_CARRIER: usize = 32;
-/// 单流下行通道容量（256 * 16KB >= 2MB 信用窗口，确保非阻塞分发永不反压卡死同连接其他子流）
-const STREAM_EVENT_CHAN_CAP: usize = 256;
+const MAX_STREAMS_PER_CARRIER: usize = 64;
 
 #[derive(Debug, Clone)]
 pub struct VeilClientConfig {
@@ -84,28 +84,43 @@ enum DownlinkEvent {
     Window(u32),
 }
 
-enum CarrierOutCmd {
+enum CarrierCtrlCmd {
     Frame(VeilFrame),
     FatalAlert(u8),
     CloseReaderEof,
 }
 
+#[derive(Clone)]
+struct ClientStreamSlot {
+    tx: mpsc::UnboundedSender<DownlinkEvent>,
+    queued_bytes: Arc<AtomicUsize>,
+    hard_cap_bytes: usize,
+}
+
 /// 单条活跃 `H2-TCP` 承载连接句柄
 struct TcpCarrierHandle {
-    tx: mpsc::Sender<CarrierOutCmd>,
-    streams: Arc<StdMutex<HashMap<u16, mpsc::Sender<DownlinkEvent>>>>,
+    /// 8 帧浅数据队列：承载 `STREAM_OPEN` / `STREAM_DATA` / `STREAM_FIN` / `UDP_ASSOC_DATA`，严格保序并抑制应用层队头阻塞
+    data_tx: mpsc::Sender<VeilFrame>,
+    /// 高优控制帧无界通道：承载 `STREAM_WINDOW` / `STREAM_RST` / `CARRIER_CHAFF` / `CARRIER_GOAWAY` / `Alert`，零排队直通
+    ctrl_tx: mpsc::UnboundedSender<CarrierCtrlCmd>,
+    streams: Arc<StdMutex<HashMap<u16, ClientStreamSlot>>>,
     udp_assocs: Arc<StdMutex<HashMap<u16, mpsc::Sender<(Option<TargetAddr>, Vec<u8>)>>>>,
     next_stream_id: AtomicU16,
     next_udp_id: AtomicU16,
     active_streams: Arc<AtomicUsize>,
     inflight_waiting: Arc<AtomicUsize>,
+    first_wait_ms: Arc<AtomicU64>,
     total_bytes: Arc<AtomicU64>,
     soft_quota_bytes: u64,
     created_at: Instant,
     soft_lifetime: Duration,
     last_rx_ms: Arc<AtomicU64>,
+    last_tx_ms: Arc<AtomicU64>,
     is_bulk_lane: Arc<AtomicBool>,
+    /// DPD 探测在途标记（收到任意下行字节立即自动恢复为 `false`，绝不永久毒化承载连接）
+    suspect: Arc<AtomicBool>,
     draining: Arc<AtomicBool>,
+    goaway_sent: AtomicBool,
     dead: Arc<AtomicBool>,
     boot_epoch: Instant,
 }
@@ -118,7 +133,7 @@ impl TcpCarrierHandle {
         if self.created_at.elapsed() >= self.soft_lifetime
             || self.total_bytes.load(Ordering::Relaxed) >= self.soft_quota_bytes
         {
-            self.draining.store(true, Ordering::Release);
+            self.mark_draining_with_goaway(0x00);
             return false;
         }
         let active = self.active_streams.load(Ordering::Relaxed);
@@ -134,12 +149,32 @@ impl TcpCarrierHandle {
     fn alloc_odd_stream_id(&self) -> Option<u16> {
         let id = self.next_stream_id.fetch_add(2, Ordering::Relaxed);
         if id >= 64000 {
-            self.draining.store(true, Ordering::Release);
+            self.mark_draining_with_goaway(0x00);
             if id >= 65533 {
                 return None;
             }
         }
         Some(id)
+    }
+
+    fn mark_draining_with_goaway(&self, reason: u8) {
+        self.draining.store(true, Ordering::Release);
+        if !self.goaway_sent.swap(true, Ordering::AcqRel) {
+            let next_sid = self.next_stream_id.load(Ordering::Acquire);
+            let last_sid = next_sid.saturating_sub(2);
+            let _ = self
+                .ctrl_tx
+                .send(CarrierCtrlCmd::Frame(VeilFrame::carrier_goaway(
+                    last_sid, reason,
+                )));
+        }
+    }
+
+    fn note_stream_waiting_start(&self) {
+        if self.inflight_waiting.fetch_add(1, Ordering::AcqRel) == 0 {
+            self.first_wait_ms
+                .store(self.now_rel_ms(), Ordering::Release);
+        }
     }
 
     #[inline]
@@ -177,6 +212,7 @@ pub struct VeilClientPool {
     cached_remote: RwLock<Option<(SocketAddr, Instant)>>,
     tcp_carriers: RwLock<Vec<Arc<TcpCarrierHandle>>>,
     tcp_dialing: AtomicUsize,
+    tcp_dial_notify: Notify,
     quic_carrier: RwLock<Option<Arc<QuicCarrierHandle>>>,
     quic_dial_lock: Mutex<()>,
     quic_dialing: AtomicBool,
@@ -184,10 +220,14 @@ pub struct VeilClientPool {
     last_error: StdMutex<Option<String>>,
 }
 
-struct DialingGuard<'a>(&'a AtomicUsize);
+struct DialingGuard<'a> {
+    counter: &'a AtomicUsize,
+    notify: &'a Notify,
+}
 impl Drop for DialingGuard<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+        self.notify.notify_waiters();
     }
 }
 
@@ -203,6 +243,7 @@ impl VeilClientPool {
             cached_remote: RwLock::new(None),
             tcp_carriers: RwLock::new(Vec::new()),
             tcp_dialing: AtomicUsize::new(0),
+            tcp_dial_notify: Notify::new(),
             quic_carrier: RwLock::new(None),
             quic_dial_lock: Mutex::new(()),
             quic_dialing: AtomicBool::new(false),
@@ -214,8 +255,32 @@ impl VeilClientPool {
         }))
     }
 
+    fn max_stream_auto_window_bytes(&self) -> usize {
+        let budget = self.cfg.buffer_pool_mb.max(4) * 1024 * 1024;
+        budget.clamp(4 * 1024 * 1024, MAX_AUTO_WINDOW_BYTES)
+    }
+
     pub fn last_diagnostic_error(&self) -> Option<String> {
         self.last_error.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub async fn active_tcp_carrier_count(&self) -> usize {
+        self.tcp_carriers
+            .read()
+            .await
+            .iter()
+            .filter(|c| !c.dead.load(Ordering::Acquire) && !c.draining.load(Ordering::Acquire))
+            .count()
+    }
+
+    pub async fn total_active_streams(&self) -> usize {
+        self.tcp_carriers
+            .read()
+            .await
+            .iter()
+            .filter(|c| !c.dead.load(Ordering::Acquire))
+            .map(|c| c.active_streams.load(Ordering::Acquire))
+            .sum()
     }
 
     fn record_err(&self, msg: impl Into<String>) {
@@ -303,14 +368,59 @@ impl VeilClientPool {
         }
         let pool = Arc::clone(self);
         tokio::spawn(async move {
-            if pool.tcp_carriers.read().await.iter().any(|c| !c.dead.load(Ordering::Acquire)) {
+            if pool
+                .tcp_carriers
+                .read()
+                .await
+                .iter()
+                .any(|c| !c.dead.load(Ordering::Acquire))
+            {
                 return;
             }
-            if pool.tcp_dialing.load(Ordering::Acquire) > 0 {
+            if pool
+                .tcp_dialing
+                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed)
+                .is_err()
+            {
                 return;
             }
-            pool.tcp_dialing.fetch_add(1, Ordering::AcqRel);
-            let _dg = DialingGuard(&pool.tcp_dialing);
+            let _dg = DialingGuard {
+                counter: &pool.tcp_dialing,
+                notify: &pool.tcp_dial_notify,
+            };
+            if let Ok(c) = pool.dial_new_tcp_carrier(None).await {
+                pool.tcp_carriers.write().await.push(c);
+            }
+        });
+    }
+
+    /// 后台单路异步扩容：当存量连接进入大象流车道或超过软并发阈值（16）时，后台静默补充 1 条新连接，
+    /// 既避免前台请求阻塞等待 TCP+TLS 握手，又严格限制并发拨号数为 1 彻底杜绝拨号风暴。
+    fn trigger_background_scale_tcp(self: &Arc<Self>) {
+        let max_pool = self.cfg.max_carriers.max(1);
+        if self
+            .tcp_dialing
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let pool = Arc::clone(self);
+        tokio::spawn(async move {
+            let _dg = DialingGuard {
+                counter: &pool.tcp_dialing,
+                notify: &pool.tcp_dial_notify,
+            };
+            let alive = pool
+                .tcp_carriers
+                .read()
+                .await
+                .iter()
+                .filter(|c| !c.dead.load(Ordering::Acquire) && !c.draining.load(Ordering::Acquire))
+                .count();
+            if alive >= max_pool {
+                return;
+            }
             if let Ok(c) = pool.dial_new_tcp_carrier(None).await {
                 pool.tcp_carriers.write().await.push(c);
             }
@@ -388,11 +498,24 @@ impl VeilClientPool {
         let (mut l_read, mut l_write) = local_io.split();
         let slab_up = Arc::clone(&self.slab);
         let slab_down = Arc::clone(&self.slab);
+        let abort_up = Arc::new(Notify::new());
+        let aborted_flag = Arc::new(AtomicBool::new(false));
+        let abort_up_rx = Arc::clone(&abort_up);
+        let aborted_up_rx = Arc::clone(&aborted_flag);
 
         let up = async move {
             let mut buf = slab_up.checkout(32768);
             loop {
-                match l_read.read(&mut buf).await {
+                let notified = abort_up_rx.notified();
+                if aborted_up_rx.load(Ordering::Acquire) {
+                    break;
+                }
+                let read_res = tokio::select! {
+                    biased;
+                    _ = notified => break,
+                    r = l_read.read(&mut buf) => r,
+                };
+                match read_res {
                     Ok(0) => {
                         let _ = q_send.finish();
                         break;
@@ -413,9 +536,11 @@ impl VeilClientPool {
 
         let down = async move {
             let mut buf = slab_down.checkout(32768);
+            let mut clean_eof = false;
             loop {
                 match q_recv.read(&mut buf).await {
                     Ok(Some(0)) | Ok(None) => {
+                        clean_eof = true;
                         let _ = l_write.shutdown().await;
                         break;
                     }
@@ -427,6 +552,11 @@ impl VeilClientPool {
                     Err(_) => break,
                 }
             }
+            if !clean_eof {
+                let _ = l_write.shutdown().await;
+                aborted_flag.store(true, Ordering::Release);
+                abort_up.notify_waiters();
+            }
             slab_down.checkin(buf);
         };
 
@@ -434,110 +564,169 @@ impl VeilClientPool {
         Ok(())
     }
 
-    /// 无锁并行扩池选择：
-    /// - 若存在轻载热连接 (< 3 条并发流) -> 0ms 直接复用；
-    /// - 若所有现有热连接均已承载 >= 3 条流，且 `活跃连接数 + 正在握手数 < max_carriers` ->
-    ///   **无需持锁等待**，直接并行发起一条新 TCP 承载连接并 1-RTT 捎带发出当前请求（消除单 TCP 慢启动瓶颈！）；
-    /// - 若连接池已达上限 (`max_carriers`) -> 负载均衡选择当前活跃流最少的热连接复用。
+    /// 抗拨号风暴连接池调度：
+    /// - 若存在健康轻载热连接 (`< 16` 条流且非 `suspect` / 非 `bulk_lane`) -> `0ms` 直接复用；
+    /// - 若存量健康连接已 `>= 16` 条流或处于 `bulk_lane` -> 前台请求仍 `0ms` 直接复用该热连接（不承担握手 RTT），
+    ///   同时后台单路静默扩容 1 条新连接；
+    /// - 冷启动（`alive == 0`）时若已有 1 条连接正在握手，并发请求等待其握手完成后直接复用（12 并发冷启动仅建 1 条连接！）。
     async fn acquire_carrier_or_dial(
         self: &Arc<Self>,
-        open_builder: impl FnOnce(u16) -> Result<VeilFrame, String>,
-    ) -> Result<(Arc<TcpCarrierHandle>, u16, mpsc::Receiver<DownlinkEvent>, bool), String> {
+        mut open_builder: impl FnMut(u16) -> Result<VeilFrame, String>,
+    ) -> Result<
+        (
+            Arc<TcpCarrierHandle>,
+            u16,
+            mpsc::UnboundedReceiver<DownlinkEvent>,
+            Arc<AtomicUsize>,
+            bool,
+        ),
+        String,
+    > {
         let max_pool = self.cfg.max_carriers.max(1);
+        let hard_cap_bytes = self.max_stream_auto_window_bytes() + 512 * 1024;
 
-        // 第 1 步：优先寻找轻载 (< SOFT_STREAMS_PER_CARRIER) 热连接
-        let (light_pick, full_pick, alive_count) = {
-            let mut guard = self.tcp_carriers.write().await;
-            guard.retain(|c| {
-                !c.dead.load(Ordering::Acquire)
-                    && !(c.draining.load(Ordering::Acquire)
-                        && c.active_streams.load(Ordering::Relaxed) == 0)
-            });
-            let alive = guard.len();
-            let light = guard
-                .iter()
-                .filter(|c| c.is_usable(true, SOFT_STREAMS_PER_CARRIER))
-                .min_by_key(|c| c.active_streams.load(Ordering::Relaxed))
-                .cloned();
-            let any = guard
-                .iter()
-                .filter(|c| c.is_usable(true, MAX_STREAMS_PER_CARRIER))
-                .min_by_key(|c| c.active_streams.load(Ordering::Relaxed))
-                .or_else(|| {
-                    guard
-                        .iter()
-                        .filter(|c| c.is_usable(false, MAX_STREAMS_PER_CARRIER))
-                        .min_by_key(|c| c.active_streams.load(Ordering::Relaxed))
-                })
-                .cloned();
-            (light, any, alive)
-        };
-
-        if let Some(c) = light_pick {
-            if let Some(sid) = c.alloc_odd_stream_id() {
-                let (ev_tx, ev_rx) = mpsc::channel(STREAM_EVENT_CHAN_CAP);
-                c.streams
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(sid, ev_tx);
-                c.active_streams.fetch_add(1, Ordering::Relaxed);
-                c.inflight_waiting.fetch_add(1, Ordering::Relaxed);
-                return Ok((c, sid, ev_rx, false));
-            }
-        }
-
-        // 第 2 步：若尚未达到连接池上限，立即无锁并行新建承载连接（1-RTT 捎带首包！）
-        let dialing_now = self.tcp_dialing.load(Ordering::Acquire);
-        if alive_count + dialing_now < max_pool || full_pick.is_none() {
-            self.tcp_dialing.fetch_add(1, Ordering::AcqRel);
-            let _dg = DialingGuard(&self.tcp_dialing);
-
-            let sid = 1u16;
-            let open_frame = open_builder(sid)?;
-            let (ev_tx, ev_rx) = mpsc::channel(STREAM_EVENT_CHAN_CAP);
-            let c = match self
-                .dial_new_tcp_carrier(Some((sid, open_frame, ev_tx)))
-                .await
-            {
-                Ok(c) => c,
-                Err(e) => {
-                    self.record_err(&e);
-                    return Err(e);
-                }
+        for attempt in 0..2 {
+            let notified = self.tcp_dial_notify.notified();
+            let (healthy_light, healthy_any, suspect_any, alive_count) = {
+                let mut guard = self.tcp_carriers.write().await;
+                guard.retain(|c| {
+                    !c.dead.load(Ordering::Acquire)
+                        && !(c.draining.load(Ordering::Acquire)
+                            && c.active_streams.load(Ordering::Relaxed) == 0)
+                });
+                let alive = guard.len();
+                let h_light = guard
+                    .iter()
+                    .filter(|c| {
+                        !c.suspect.load(Ordering::Acquire)
+                            && c.is_usable(true, SOFT_STREAMS_PER_CARRIER)
+                    })
+                    .min_by_key(|c| c.active_streams.load(Ordering::Relaxed))
+                    .cloned();
+                let h_any = guard
+                    .iter()
+                    .filter(|c| {
+                        !c.suspect.load(Ordering::Acquire)
+                            && c.is_usable(true, MAX_STREAMS_PER_CARRIER)
+                    })
+                    .min_by_key(|c| c.active_streams.load(Ordering::Relaxed))
+                    .or_else(|| {
+                        guard
+                            .iter()
+                            .filter(|c| {
+                                !c.suspect.load(Ordering::Acquire)
+                                    && c.is_usable(false, MAX_STREAMS_PER_CARRIER)
+                            })
+                            .min_by_key(|c| c.active_streams.load(Ordering::Relaxed))
+                    })
+                    .cloned();
+                let s_any = guard
+                    .iter()
+                    .filter(|c| {
+                        c.suspect.load(Ordering::Acquire)
+                            && c.is_usable(false, MAX_STREAMS_PER_CARRIER)
+                    })
+                    .min_by_key(|c| c.active_streams.load(Ordering::Relaxed))
+                    .cloned();
+                (h_light, h_any, s_any, alive)
             };
-            self.tcp_carriers.write().await.push(Arc::clone(&c));
-            return Ok((c, sid, ev_rx, true));
-        }
 
-        // 第 3 步：连接池已满，直接负载均衡复用活跃流最少的热连接（无需等待新连接握手！）
-        if let Some(c) = full_pick {
-            if let Some(sid) = c.alloc_odd_stream_id() {
-                let (ev_tx, ev_rx) = mpsc::channel(STREAM_EVENT_CHAN_CAP);
-                c.streams
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(sid, ev_tx);
-                c.active_streams.fetch_add(1, Ordering::Relaxed);
-                c.inflight_waiting.fetch_add(1, Ordering::Relaxed);
-                return Ok((c, sid, ev_rx, false));
+            if let Some(c) = healthy_light {
+                if let Some(sid) = c.alloc_odd_stream_id() {
+                    let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+                    let queued_bytes = Arc::new(AtomicUsize::new(0));
+                    c.streams.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                        sid,
+                        ClientStreamSlot {
+                            tx: ev_tx,
+                            queued_bytes: Arc::clone(&queued_bytes),
+                            hard_cap_bytes,
+                        },
+                    );
+                    c.active_streams.fetch_add(1, Ordering::Relaxed);
+                    c.note_stream_waiting_start();
+                    return Ok((c, sid, ev_rx, queued_bytes, false));
+                }
             }
+
+            if let Some(c) = healthy_any {
+                if alive_count < max_pool {
+                    self.trigger_background_scale_tcp();
+                }
+                if let Some(sid) = c.alloc_odd_stream_id() {
+                    let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+                    let queued_bytes = Arc::new(AtomicUsize::new(0));
+                    c.streams.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                        sid,
+                        ClientStreamSlot {
+                            tx: ev_tx,
+                            queued_bytes: Arc::clone(&queued_bytes),
+                            hard_cap_bytes,
+                        },
+                    );
+                    c.active_streams.fetch_add(1, Ordering::Relaxed);
+                    c.note_stream_waiting_start();
+                    return Ok((c, sid, ev_rx, queued_bytes, false));
+                }
+            }
+
+            // 冷启动合并：尚无任何可用连接，但已有首条连接正在握手 -> 等待其完成直接 0-RTT 复用，避免并发拨号风暴
+            if attempt == 0
+                && suspect_any.is_none()
+                && self.tcp_dialing.load(Ordering::Acquire) > 0
+            {
+                let _ = tokio::time::timeout(Duration::from_secs(4), notified).await;
+                continue;
+            }
+
+            // 若仅有 suspect 承载且连接池已达上限，复用该 suspect 承载；否则新建一条干净承载对冲
+            if alive_count + self.tcp_dialing.load(Ordering::Acquire) >= max_pool {
+                if let Some(c) = suspect_any {
+                    if let Some(sid) = c.alloc_odd_stream_id() {
+                        let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+                        let queued_bytes = Arc::new(AtomicUsize::new(0));
+                        c.streams.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                            sid,
+                            ClientStreamSlot {
+                                tx: ev_tx,
+                                queued_bytes: Arc::clone(&queued_bytes),
+                                hard_cap_bytes,
+                            },
+                        );
+                        c.active_streams.fetch_add(1, Ordering::Relaxed);
+                        c.note_stream_waiting_start();
+                        return Ok((c, sid, ev_rx, queued_bytes, false));
+                    }
+                }
+            }
+
+            break;
         }
 
-        // 兜底新建
+        // 前台新建承载（1-RTT 捎带首包）
         self.tcp_dialing.fetch_add(1, Ordering::AcqRel);
-        let _dg = DialingGuard(&self.tcp_dialing);
+        let _dg = DialingGuard {
+            counter: &self.tcp_dialing,
+            notify: &self.tcp_dial_notify,
+        };
         let sid = 1u16;
         let open_frame = open_builder(sid)?;
-        let (ev_tx, ev_rx) = mpsc::channel(STREAM_EVENT_CHAN_CAP);
+        let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+        let queued_bytes = Arc::new(AtomicUsize::new(0));
+        let init_slot = ClientStreamSlot {
+            tx: ev_tx,
+            queued_bytes: Arc::clone(&queued_bytes),
+            hard_cap_bytes,
+        };
         let c = self
-            .dial_new_tcp_carrier(Some((sid, open_frame, ev_tx)))
+            .dial_new_tcp_carrier(Some((sid, open_frame, init_slot)))
             .await
             .map_err(|e| {
                 self.record_err(&e);
                 e
             })?;
         self.tcp_carriers.write().await.push(Arc::clone(&c));
-        Ok((c, sid, ev_rx, true))
+        Ok((c, sid, ev_rx, queued_bytes, true))
     }
 
     async fn proxy_via_tcp_pool(
@@ -553,7 +742,7 @@ impl VeilClientPool {
         let (pad_len, nodelay) = shaper.plan_open_padding(raw_open_len, initial_payload);
 
         let target_cl = target.clone();
-        let (carrier, stream_id, rx_ev, opened_in_1rtt) = self
+        let (carrier, stream_id, rx_ev, queued_bytes, opened_in_1rtt) = self
             .acquire_carrier_or_dial(|sid| {
                 VeilFrame::stream_open(
                     sid,
@@ -575,26 +764,27 @@ impl VeilClientPool {
                 pad_len,
                 nodelay,
             )?;
-            if carrier
-                .tx
-                .send(CarrierOutCmd::Frame(open_frame))
-                .await
-                .is_err()
-            {
+            if carrier.data_tx.send(open_frame).await.is_err() {
                 self.cleanup_stream_slot(&carrier, stream_id, true);
                 return Err("承载连接发送队列已关闭".to_string());
             }
         }
 
         let init_win_bytes = (DEFAULT_INIT_WINDOW_KB as usize) * 1024;
+        let max_auto_win = self.max_stream_auto_window_bytes().max(init_win_bytes);
         let send_credit = Arc::new(AtomicUsize::new(init_win_bytes));
         let credit_notify = Arc::new(Notify::new());
         let waiting_first_rx = Arc::new(AtomicBool::new(true));
         let stream_bytes = Arc::new(AtomicUsize::new(initial_payload.len()));
 
+        // 异常断流双向联动：当承载死亡、收到 RST 或写本地失败时，立即唤醒并终止读本地 socket 的上行协程
+        let abort_uplink = Arc::new(Notify::new());
+        let uplink_aborted = Arc::new(AtomicBool::new(false));
+
         let (mut l_read, mut l_write) = local_io.split();
-        let tx_up = carrier.tx.clone();
-        let tx_win = carrier.tx.clone();
+        let data_tx_up = carrier.data_tx.clone();
+        let ctrl_tx_up = carrier.ctrl_tx.clone();
+        let ctrl_tx_win = carrier.ctrl_tx.clone();
         let slab_up = Arc::clone(&self.slab);
         let send_credit_up = Arc::clone(&send_credit);
         let credit_notify_up = Arc::clone(&credit_notify);
@@ -602,28 +792,49 @@ impl VeilClientPool {
         let is_bulk_up = Arc::clone(&carrier.is_bulk_lane);
         let total_carrier_up = Arc::clone(&carrier.total_bytes);
         let dead_flag = Arc::clone(&carrier.dead);
+        let abort_uplink_rx = Arc::clone(&abort_uplink);
+        let uplink_aborted_rx = Arc::clone(&uplink_aborted);
+        let pool_for_up = Arc::clone(self);
 
         let uplink = async move {
             let mut buf = slab_up.checkout(32768);
             loop {
-                match l_read.read(&mut buf).await {
+                let abort_fut = abort_uplink_rx.notified();
+                if uplink_aborted_rx.load(Ordering::Acquire) {
+                    break;
+                }
+                let read_res = tokio::select! {
+                    biased;
+                    _ = abort_fut => break,
+                    r = l_read.read(&mut buf) => r,
+                };
+                match read_res {
                     Ok(0) => {
-                        let _ = tx_up
-                            .send(CarrierOutCmd::Frame(VeilFrame::stream_fin(stream_id)))
-                            .await;
+                        let _ = data_tx_up.send(VeilFrame::stream_fin(stream_id)).await;
                         break;
                     }
                     Ok(n) => {
                         while send_credit_up.load(Ordering::Acquire) == 0 {
-                            if dead_flag.load(Ordering::Acquire) {
+                            if dead_flag.load(Ordering::Acquire)
+                                || uplink_aborted_rx.load(Ordering::Acquire)
+                            {
                                 slab_up.checkin(buf);
                                 return;
                             }
-                            let _ = tokio::time::timeout(
-                                Duration::from_millis(150),
-                                credit_notify_up.notified(),
-                            )
-                            .await;
+                            let a_fut = abort_uplink_rx.notified();
+                            let c_fut = credit_notify_up.notified();
+                            if uplink_aborted_rx.load(Ordering::Acquire) {
+                                slab_up.checkin(buf);
+                                return;
+                            }
+                            tokio::select! {
+                                biased;
+                                _ = a_fut => {
+                                    slab_up.checkin(buf);
+                                    return;
+                                }
+                                _ = tokio::time::timeout(Duration::from_millis(150), c_fut) => {}
+                            }
                         }
                         let _ = send_credit_up.fetch_update(
                             Ordering::AcqRel,
@@ -632,25 +843,37 @@ impl VeilClientPool {
                         );
 
                         let cum = stream_bytes_up.fetch_add(n, Ordering::Relaxed) + n;
-                        if cum >= ELEPHANT_FLOW_BYTES {
-                            is_bulk_up.store(true, Ordering::Relaxed);
+                        if cum >= ELEPHANT_FLOW_BYTES && !is_bulk_up.swap(true, Ordering::Relaxed) {
+                            pool_for_up.trigger_background_scale_tcp();
                         }
                         total_carrier_up.fetch_add(n as u64, Ordering::Relaxed);
 
                         let shaped = shaper.shape_data(stream_id, &buf[..n], false);
                         for f in shaped.frames {
-                            if tx_up.send(CarrierOutCmd::Frame(f)).await.is_err() {
+                            let a_fut = abort_uplink_rx.notified();
+                            if uplink_aborted_rx.load(Ordering::Acquire) {
                                 slab_up.checkin(buf);
                                 return;
+                            }
+                            tokio::select! {
+                                biased;
+                                _ = a_fut => {
+                                    slab_up.checkin(buf);
+                                    return;
+                                }
+                                s_res = data_tx_up.send(f) => {
+                                    if s_res.is_err() {
+                                        slab_up.checkin(buf);
+                                        return;
+                                    }
+                                }
                             }
                         }
                     }
                     Err(_) => {
-                        let _ = tx_up
-                            .send(CarrierOutCmd::Frame(VeilFrame::stream_rst(
-                                stream_id, 0x00,
-                            )))
-                            .await;
+                        let _ = ctrl_tx_up.send(CarrierCtrlCmd::Frame(VeilFrame::stream_rst(
+                            stream_id, 0x00,
+                        )));
                         break;
                     }
                 }
@@ -665,37 +888,60 @@ impl VeilClientPool {
         let stream_bytes_down = Arc::clone(&stream_bytes);
         let is_bulk_down = Arc::clone(&carrier.is_bulk_lane);
         let total_carrier_down = Arc::clone(&carrier.total_bytes);
+        let pool_for_down = Arc::clone(self);
 
         let downlink = async move {
             let mut rx_ev = rx_ev;
             let mut unacked_win: u32 = 0;
-            // 每消费 256 KB 及时回发一次信用增量（总窗口 2MB，确保对端永远满速流水线发送不断档！）
+            let mut cur_win: usize = init_win_bytes;
+            let mut fast_consumed: usize = 0;
             let win_batch_threshold: u32 = 256 * 1024;
+            let mut clean_fin = false;
 
             while let Some(ev) = rx_ev.recv().await {
                 if waiting_flag_down.swap(false, Ordering::AcqRel) {
-                    inflight_counter.fetch_sub(1, Ordering::Relaxed);
+                    inflight_counter.fetch_sub(1, Ordering::AcqRel);
                 }
                 match ev {
                     DownlinkEvent::Data(chunk) => {
                         let clen = chunk.len();
                         let cum = stream_bytes_down.fetch_add(clen, Ordering::Relaxed) + clen;
-                        if cum >= ELEPHANT_FLOW_BYTES {
-                            is_bulk_down.store(true, Ordering::Relaxed);
+                        if cum >= ELEPHANT_FLOW_BYTES
+                            && !is_bulk_down.swap(true, Ordering::Relaxed)
+                        {
+                            pool_for_down.trigger_background_scale_tcp();
                         }
                         total_carrier_down.fetch_add(clen as u64, Ordering::Relaxed);
 
                         if l_write.write_all(&chunk).await.is_err() {
-                            let _ = tx_win
-                                .try_send(CarrierOutCmd::Frame(VeilFrame::stream_rst(
-                                    stream_id, 0x00,
-                                )));
+                            let _ = ctrl_tx_win.send(CarrierCtrlCmd::Frame(
+                                VeilFrame::stream_rst(stream_id, 0x00),
+                            ));
                             break;
                         }
+                        let rem_queued = queued_bytes
+                            .fetch_sub(clen, Ordering::AcqRel)
+                            .saturating_sub(clen);
                         unacked_win = unacked_win.saturating_add(clen as u32);
+
+                        // BDP 自适应窗口扩容：仅当本地消费者持续快速排空（通道积压 <= 128KB，非慢消费者）时自动倍增窗口
+                        if cur_win < max_auto_win {
+                            if rem_queued <= 128 * 1024 {
+                                fast_consumed = fast_consumed.saturating_add(clen);
+                                if fast_consumed >= cur_win / 2 {
+                                    let grow = cur_win.min(max_auto_win - cur_win);
+                                    cur_win += grow;
+                                    fast_consumed = 0;
+                                    unacked_win = unacked_win.saturating_add(grow as u32);
+                                }
+                            } else {
+                                fast_consumed = 0;
+                            }
+                        }
+
                         if unacked_win >= win_batch_threshold {
-                            if tx_win
-                                .try_send(CarrierOutCmd::Frame(VeilFrame::stream_window(
+                            if ctrl_tx_win
+                                .send(CarrierCtrlCmd::Frame(VeilFrame::stream_window(
                                     stream_id,
                                     unacked_win,
                                 )))
@@ -710,6 +956,7 @@ impl VeilClientPool {
                         credit_notify_down.notify_waiters();
                     }
                     DownlinkEvent::Fin => {
+                        clean_fin = true;
                         let _ = l_write.shutdown().await;
                         break;
                     }
@@ -718,7 +965,13 @@ impl VeilClientPool {
                     }
                 }
             }
-            send_credit_down.fetch_add(2 * 1024 * 1024, Ordering::AcqRel);
+
+            if !clean_fin {
+                let _ = l_write.shutdown().await;
+                uplink_aborted.store(true, Ordering::Release);
+                abort_uplink.notify_waiters();
+            }
+            send_credit_down.fetch_add(MAX_AUTO_WINDOW_BYTES, Ordering::AcqRel);
             credit_notify_down.notify_waiters();
         };
 
@@ -748,7 +1001,7 @@ impl VeilClientPool {
     /// 新建一条 `H2-TCP` 拟态浏览器 TLS 1.3 承载连接（真正的 `1-RTT`：`ClientFinished + Veil-Preface + STREAM_OPEN` 同包合并发出！）
     async fn dial_new_tcp_carrier(
         &self,
-        initial_open: Option<(u16, VeilFrame, mpsc::Sender<DownlinkEvent>)>,
+        initial_open: Option<(u16, VeilFrame, ClientStreamSlot)>,
     ) -> Result<Arc<TcpCarrierHandle>, String> {
         let remote_addr = self.resolve_cached_server().await?;
         let tcp = connect_marked_tcp(remote_addr, self.cfg.so_mark, Duration::from_secs(6)).await?;
@@ -765,7 +1018,7 @@ impl VeilClientPool {
             keys: self.keys.clone(),
         };
 
-        let streams_map: Arc<StdMutex<HashMap<u16, mpsc::Sender<DownlinkEvent>>>> =
+        let streams_map: Arc<StdMutex<HashMap<u16, ClientStreamSlot>>> =
             Arc::new(StdMutex::new(HashMap::new()));
         let udp_map: Arc<StdMutex<HashMap<u16, mpsc::Sender<(Option<TargetAddr>, Vec<u8>)>>>> =
             Arc::new(StdMutex::new(HashMap::new()));
@@ -774,11 +1027,11 @@ impl VeilClientPool {
         let mut next_sid_start = 1u16;
 
         let mut first_inner_frames = Vec::with_capacity(512);
-        if let Some((sid, open_frame, ev_tx)) = initial_open {
+        if let Some((sid, open_frame, init_slot)) = initial_open {
             streams_map
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(sid, ev_tx);
+                .insert(sid, init_slot);
             active_streams.store(1, Ordering::Relaxed);
             inflight_waiting.store(1, Ordering::Relaxed);
             next_sid_start = sid + 2;
@@ -836,27 +1089,34 @@ impl VeilClientPool {
         let (_, expected_s_verify) =
             compute_exporter_verifiers(&self.keys.auth_key, &tls_stream.exporter_64);
 
-        let (tx, rx) = mpsc::channel::<CarrierOutCmd>(1024);
+        // 8 帧浅数据队列（消除应用层队头阻塞） + 独立高优控制通道（保障窗口更新、RST 与 DPD 零排队）
+        let (data_tx, data_rx) = mpsc::channel::<VeilFrame>(CARRIER_DATA_QUEUE_CAP);
+        let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel::<CarrierCtrlCmd>();
         let mut rng = rand::thread_rng();
         let soft_mb = rng.gen_range(32u64..=128u64);
         let soft_secs = rng.gen_range(240u64..=720u64);
         let boot_epoch = Instant::now();
 
         let handle = Arc::new(TcpCarrierHandle {
-            tx: tx.clone(),
+            data_tx,
+            ctrl_tx,
             streams: Arc::clone(&streams_map),
             udp_assocs: Arc::clone(&udp_map),
             next_stream_id: AtomicU16::new(next_sid_start),
             next_udp_id: AtomicU16::new(2),
             active_streams: Arc::clone(&active_streams),
             inflight_waiting: Arc::clone(&inflight_waiting),
+            first_wait_ms: Arc::new(AtomicU64::new(0)),
             total_bytes: Arc::new(AtomicU64::new(first_flight_len as u64)),
             soft_quota_bytes: soft_mb * 1024 * 1024,
             created_at: boot_epoch,
             soft_lifetime: Duration::from_secs(soft_secs),
             last_rx_ms: Arc::new(AtomicU64::new(0)),
+            last_tx_ms: Arc::new(AtomicU64::new(0)),
             is_bulk_lane: Arc::new(AtomicBool::new(false)),
+            suspect: Arc::new(AtomicBool::new(false)),
             draining: Arc::new(AtomicBool::new(false)),
+            goaway_sent: AtomicBool::new(false),
             dead: Arc::new(AtomicBool::new(false)),
             boot_epoch,
         });
@@ -864,7 +1124,8 @@ impl VeilClientPool {
         spawn_tcp_carrier_workers(
             Arc::clone(&handle),
             tls_stream,
-            rx,
+            data_rx,
+            ctrl_rx,
             self.keys.auth_key,
             expected_s_verify,
             inner_aead,
@@ -1010,14 +1271,28 @@ impl VeilClientPool {
         tokio::spawn(async move {
             loop {
                 tokio::select! {
-                    _ = &mut stop_rx => break,
+                    _ = &mut stop_rx => {
+                        for c in pool.tcp_carriers.read().await.iter() {
+                            c.mark_draining_with_goaway(0x00);
+                        }
+                        break;
+                    }
                     accepted = listener.accept() => {
-                        let Ok((stream, _)) = accepted else { continue };
-                        let _ = stream.set_nodelay(true);
-                        let p = Arc::clone(&pool);
-                        tokio::spawn(async move {
-                            let _ = handle_local_bridge_conn(p, stream).await;
-                        });
+                        match accepted {
+                            Ok((stream, _)) => {
+                                let _ = stream.set_nodelay(true);
+                                let p = Arc::clone(&pool);
+                                tokio::spawn(async move {
+                                    let _ = handle_local_bridge_conn(p, stream).await;
+                                });
+                            }
+                            Err(e) => {
+                                if !is_transient_accept_error(&e) {
+                                    // EMFILE / ENFILE 等文件描述符耗尽错误：退避 100ms 避免单核 100% 忙等
+                                    tokio::time::sleep(Duration::from_millis(100)).await;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1029,11 +1304,13 @@ impl VeilClientPool {
 
 /// 彻底物理分离的全双工双协程承载架构：
 /// - **Reader 专属协程**：绝不进入 `tokio::select!`，零取消安全隐患，批量 64KB 解密无阻塞派发；
-/// - **Writer + DPD 专属协程**：批量合并最多 32KB 上行帧并执行空闲零心跳的按需死链探测。
+/// - **Writer + DPD 专属协程**：优先排空高优控制帧 + 8 帧浅数据队列批量合并写出，并执行零误判可恢复按需死链探测。
+#[allow(clippy::too_many_arguments)]
 fn spawn_tcp_carrier_workers(
     handle: Arc<TcpCarrierHandle>,
     tls_stream: Tls13Stream<TcpStream>,
-    mut rx_out: mpsc::Receiver<CarrierOutCmd>,
+    mut rx_data: mpsc::Receiver<VeilFrame>,
+    mut rx_ctrl: mpsc::UnboundedReceiver<CarrierCtrlCmd>,
     auth_key: [u8; 32],
     expected_s_verify: [u8; 16],
     inner_aead: bool,
@@ -1054,6 +1331,8 @@ fn spawn_tcp_carrier_workers(
             h_read
                 .last_rx_ms
                 .store(h_read.now_rel_ms(), Ordering::Release);
+            // 收到任意对端数据即证明承载链路存活，立即恢复 suspect 状态
+            h_read.suspect.store(false, Ordering::Release);
 
             if !verified_server_preface {
                 preface_accum.extend_from_slice(&chunk);
@@ -1125,14 +1404,14 @@ fn spawn_tcp_carrier_workers(
         }
 
         if let Some(code) = tls_reader.take_fatal_alert() {
-            let _ = h_read.tx.try_send(CarrierOutCmd::FatalAlert(code));
+            let _ = h_read.ctrl_tx.send(CarrierCtrlCmd::FatalAlert(code));
         } else {
-            let _ = h_read.tx.try_send(CarrierOutCmd::CloseReaderEof);
+            let _ = h_read.ctrl_tx.send(CarrierCtrlCmd::CloseReaderEof);
         }
         teardown_carrier_state(&h_read);
     });
 
-    // 2. 专属上行批量写入 + 按需死链探测协程
+    // 2. 专属上行批量写入 + 零误判按需死链探测协程
     let h_write = Arc::clone(&handle);
     tokio::spawn(async move {
         let mut dpd_ticker = tokio::time::interval(Duration::from_millis(800));
@@ -1144,53 +1423,33 @@ fn spawn_tcp_carrier_workers(
         let mut batch_bytes = Vec::with_capacity(32768);
 
         loop {
+            batch_bytes.clear();
+            let mut fatal_alert: Option<u8> = None;
+            let mut force_close = false;
+
             tokio::select! {
                 biased;
 
-                cmd_opt = rx_out.recv() => {
-                    let Some(cmd) = cmd_opt else { break };
+                ctrl_opt = rx_ctrl.recv() => {
+                    let Some(cmd) = ctrl_opt else { break };
                     match cmd {
-                        CarrierOutCmd::FatalAlert(code) => {
-                            let _ = tls_writer.send_plain_alert(code).await;
-                            break;
+                        CarrierCtrlCmd::FatalAlert(code) => {
+                            fatal_alert = Some(code);
+                            force_close = true;
                         }
-                        CarrierOutCmd::CloseReaderEof => break,
-                        CarrierOutCmd::Frame(first_frame) => {
-                            last_activity = Instant::now();
-                            batch_bytes.clear();
-                            first_frame.encode_into(&mut batch_bytes);
-
-                            let mut force_close = false;
-                            while batch_bytes.len() < 32768 {
-                                match rx_out.try_recv() {
-                                    Ok(CarrierOutCmd::Frame(nf)) => nf.encode_into(&mut batch_bytes),
-                                    Ok(CarrierOutCmd::FatalAlert(code)) => {
-                                        let _ = tls_writer.send_plain_alert(code).await;
-                                        force_close = true;
-                                        break;
-                                    }
-                                    Ok(CarrierOutCmd::CloseReaderEof) => {
-                                        force_close = true;
-                                        break;
-                                    }
-                                    Err(_) => break,
-                                }
-                            }
-                            if force_close {
-                                break;
-                            }
-
-                            let out_slice = if let Some(cipher) = c2s_inner.as_mut() {
-                                let enc = cipher.seal_chunk(&batch_bytes);
-                                tls_writer.write_app_data(&enc).await
-                            } else {
-                                tls_writer.write_app_data(&batch_bytes).await
-                            };
-                            if out_slice.is_err() {
-                                break;
-                            }
+                        CarrierCtrlCmd::CloseReaderEof => {
+                            force_close = true;
+                        }
+                        CarrierCtrlCmd::Frame(f) => {
+                            f.encode_into(&mut batch_bytes);
                         }
                     }
+                }
+
+                data_opt = rx_data.recv() => {
+                    let Some(first_frame) = data_opt else { break };
+                    last_activity = Instant::now();
+                    first_frame.encode_into(&mut batch_bytes);
                 }
 
                 _ = dpd_ticker.tick() => {
@@ -1201,22 +1460,39 @@ fn spawn_tcp_carrier_workers(
                     let waiting = h_write.inflight_waiting.load(Ordering::Relaxed);
 
                     if active == 0 && last_activity.elapsed() >= idle_limit {
-                        h_write.draining.store(true, Ordering::Release);
+                        h_write.mark_draining_with_goaway(0x00);
+                        let next_sid = h_write.next_stream_id.load(Ordering::Acquire);
+                        let goaway = VeilFrame::carrier_goaway(next_sid.saturating_sub(2), 0x00).to_bytes();
+                        let _ = if let Some(cipher) = c2s_inner.as_mut() {
+                            tls_writer.write_app_data(&cipher.seal_chunk(&goaway)).await
+                        } else {
+                            tls_writer.write_app_data(&goaway).await
+                        };
                         let _ = tls_writer.send_close_notify().await;
                         break;
                     }
 
                     let cur_last_rx = h_write.last_rx_ms.load(Ordering::Acquire);
+                    let wait_anchor = h_write.first_wait_ms.load(Ordering::Acquire);
+                    // 以「最近收到下行时刻」与「当前挂起流开始等待时刻」的较新值为基准，杜绝空闲后首个慢源站请求误触发 DPD！
+                    let silence_baseline = cur_last_rx.max(wait_anchor);
+
                     if let Some((sent_t, rx_before_probe)) = probe_sent_at {
                         if cur_last_rx > rx_before_probe || waiting == 0 {
                             probe_sent_at = None;
+                            h_write.suspect.store(false, Ordering::Release);
+                            if waiting > 0 {
+                                h_write.first_wait_ms.store(h_write.now_rel_ms(), Ordering::Release);
+                            }
                         } else if sent_t.elapsed() >= Duration::from_millis(1600) {
+                            // 探测发出 1600ms 仍无任何响应 -> 确认为死链黑洞，退出循环执行 teardown
                             break;
                         }
                     } else if waiting > 0 {
-                        let silent_ms = h_write.now_rel_ms().saturating_sub(cur_last_rx);
+                        let silent_ms = h_write.now_rel_ms().saturating_sub(silence_baseline);
                         if silent_ms >= 2200 {
-                            h_write.draining.store(true, Ordering::Release);
+                            // 仅置可恢复的 suspect（绝不置永久 draining！收到探测回包后自动清除 suspect）
+                            h_write.suspect.store(true, Ordering::Release);
                             probe_sent_at = Some((Instant::now(), cur_last_rx));
                             let chaff_len = rand::thread_rng().gen_range(64..=200);
                             let probe = VeilFrame::carrier_chaff(chaff_len, true).to_bytes();
@@ -1230,7 +1506,60 @@ fn spawn_tcp_carrier_workers(
                             }
                         }
                     }
+                    continue;
                 }
+            }
+
+            // 优先排空所有已就绪控制帧（窗口更新 / DPD 应答 / RST），再合并最多 32KB 数据帧
+            if !force_close {
+                while batch_bytes.len() < 32768 {
+                    match rx_ctrl.try_recv() {
+                        Ok(CarrierCtrlCmd::Frame(cf)) => cf.encode_into(&mut batch_bytes),
+                        Ok(CarrierCtrlCmd::FatalAlert(code)) => {
+                            fatal_alert = Some(code);
+                            force_close = true;
+                            break;
+                        }
+                        Ok(CarrierCtrlCmd::CloseReaderEof) => {
+                            force_close = true;
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+            if !force_close {
+                while batch_bytes.len() < 32768 {
+                    match rx_data.try_recv() {
+                        Ok(df) => {
+                            last_activity = Instant::now();
+                            df.encode_into(&mut batch_bytes);
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+
+            if !batch_bytes.is_empty() {
+                h_write
+                    .last_tx_ms
+                    .store(h_write.now_rel_ms(), Ordering::Release);
+                let out_res = if let Some(cipher) = c2s_inner.as_mut() {
+                    let enc = cipher.seal_chunk(&batch_bytes);
+                    tls_writer.write_app_data(&enc).await
+                } else {
+                    tls_writer.write_app_data(&batch_bytes).await
+                };
+                if out_res.is_err() {
+                    break;
+                }
+            }
+
+            if let Some(code) = fatal_alert {
+                let _ = tls_writer.send_plain_alert(code).await;
+            }
+            if force_close {
+                break;
             }
         }
         teardown_carrier_state(&h_write);
@@ -1252,55 +1581,60 @@ fn teardown_carrier_state(handle: &Arc<TcpCarrierHandle>) {
         .clear();
 }
 
-/// 无阻塞下行帧派发（绝不 `.await` 在单个慢子流上，保障同连接其他子流零队头反压！）
+/// 按字节窗口约束的无阻塞下行帧派发（完美兼容小帧慢消费者，且永不阻塞其他子流）
 fn dispatch_client_downlink_frame(handle: &Arc<TcpCarrierHandle>, frame: VeilFrame) {
     match frame.frame_type {
         FRAME_STREAM_DATA => {
             let fin = (frame.flags & FLAG_FIN) != 0;
-            let tx_opt = handle
+            let slot_opt = handle
                 .streams
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .get(&frame.stream_id)
                 .cloned();
-            if let Some(tx) = tx_opt {
-                if !frame.payload.is_empty() && tx.try_send(DownlinkEvent::Data(frame.payload)).is_err() {
-                    // 子流通道溢出或已关闭：仅重置该子流，不影响其他活跃流
-                    handle
-                        .streams
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&frame.stream_id);
-                    let _ = handle.tx.try_send(CarrierOutCmd::Frame(VeilFrame::stream_rst(
-                        frame.stream_id,
-                        0x00,
-                    )));
-                    return;
+            if let Some(slot) = slot_opt {
+                if !frame.payload.is_empty() {
+                    let plen = frame.payload.len();
+                    let prev = slot.queued_bytes.fetch_add(plen, Ordering::AcqRel);
+                    if prev + plen > slot.hard_cap_bytes
+                        || slot.tx.send(DownlinkEvent::Data(frame.payload)).is_err()
+                    {
+                        handle
+                            .streams
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&frame.stream_id);
+                        let _ = handle.ctrl_tx.send(CarrierCtrlCmd::Frame(
+                            VeilFrame::stream_rst(frame.stream_id, 0x00),
+                        ));
+                        let _ = slot.tx.send(DownlinkEvent::Rst);
+                        return;
+                    }
                 }
                 if fin {
-                    let _ = tx.try_send(DownlinkEvent::Fin);
+                    let _ = slot.tx.send(DownlinkEvent::Fin);
                 }
             }
         }
         FRAME_STREAM_FIN => {
-            let tx_opt = handle
+            let slot_opt = handle
                 .streams
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .get(&frame.stream_id)
                 .cloned();
-            if let Some(tx) = tx_opt {
-                let _ = tx.try_send(DownlinkEvent::Fin);
+            if let Some(slot) = slot_opt {
+                let _ = slot.tx.send(DownlinkEvent::Fin);
             }
         }
         FRAME_STREAM_RST => {
-            let tx_opt = handle
+            let slot_opt = handle
                 .streams
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&frame.stream_id);
-            if let Some(tx) = tx_opt {
-                let _ = tx.try_send(DownlinkEvent::Rst);
+            if let Some(slot) = slot_opt {
+                let _ = slot.tx.send(DownlinkEvent::Rst);
             }
         }
         FRAME_STREAM_WINDOW => {
@@ -1311,14 +1645,14 @@ fn dispatch_client_downlink_frame(handle: &Arc<TcpCarrierHandle>, frame: VeilFra
                     frame.payload[2],
                     frame.payload[3],
                 ]);
-                let tx_opt = handle
+                let slot_opt = handle
                     .streams
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .get(&frame.stream_id)
                     .cloned();
-                if let Some(tx) = tx_opt {
-                    let _ = tx.try_send(DownlinkEvent::Window(inc));
+                if let Some(slot) = slot_opt {
+                    let _ = slot.tx.send(DownlinkEvent::Window(inc));
                 }
             }
         }
@@ -1336,14 +1670,16 @@ fn dispatch_client_downlink_frame(handle: &Arc<TcpCarrierHandle>, frame: VeilFra
             }
         }
         FRAME_CARRIER_GOAWAY => {
+            let _ = VeilFrame::parse_carrier_goaway(&frame.payload);
             handle.draining.store(true, Ordering::Release);
+            handle.goaway_sent.store(true, Ordering::Release);
         }
         FRAME_CARRIER_CHAFF => {
             if (frame.flags & FLAG_ACK_REQ) != 0 {
                 let len = rand::thread_rng().gen_range(64..=256);
                 let _ = handle
-                    .tx
-                    .try_send(CarrierOutCmd::Frame(VeilFrame::carrier_chaff(len, false)));
+                    .ctrl_tx
+                    .send(CarrierCtrlCmd::Frame(VeilFrame::carrier_chaff(len, false)));
             }
         }
         _ => {}
@@ -1469,7 +1805,10 @@ async fn handle_socks5_udp_associate(
             Some(c) => c,
             None => {
                 pool.tcp_dialing.fetch_add(1, Ordering::AcqRel);
-                let _dg = DialingGuard(&pool.tcp_dialing);
+                let _dg = DialingGuard {
+                    counter: &pool.tcp_dialing,
+                    notify: &pool.tcp_dial_notify,
+                };
                 let c = pool.dial_new_tcp_carrier(None).await?;
                 pool.tcp_carriers.write().await.push(Arc::clone(&c));
                 c
@@ -1514,7 +1853,7 @@ async fn handle_socks5_udp_associate(
                         0
                     };
                     if let Ok(frame) = VeilFrame::udp_datagram(assoc_id, send_addr, payload, pad) {
-                        if carrier.tx.send(CarrierOutCmd::Frame(frame)).await.is_err() {
+                        if carrier.data_tx.send(frame).await.is_err() {
                             break;
                         }
                     }
@@ -1820,7 +2159,7 @@ pub async fn connect_marked_tcp(
         .await
         .map_err(|_| format!("连接服务器 {remote} 超时"))?
         .map_err(|e| format!("连接服务器 {remote} 失败: {e}"))?;
-    let _ = stream.set_nodelay(true);
+    configure_carrier_tcp_socket(&stream);
     Ok(stream)
 }
 

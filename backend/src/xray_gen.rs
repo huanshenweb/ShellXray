@@ -320,6 +320,7 @@ pub fn build_runtime_outbound(
     Ok(build_node_outbound(node, tag, mark))
 }
 
+#[allow(dead_code)]
 pub fn generate_runtime_config(
     cfg: &AppConfig,
     has_geo: bool,
@@ -567,6 +568,14 @@ pub fn generate_runtime_config_with_veil(
         },
         "stats": {},
         "policy": {
+            "levels": {
+                "0": {
+                    "handshake": 4,
+                    "connIdle": 120,
+                    "uplinkOnly": 2,
+                    "downlinkOnly": 5
+                }
+            },
             "system": {
                 "statsInboundUplink": true,
                 "statsInboundDownlink": true,

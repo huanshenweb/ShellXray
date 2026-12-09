@@ -21,8 +21,10 @@
 - **0-RTT 代理载荷首飞（Zero-Extra-RTT Piggybacking）**：
   - 连接池启动即后台预热首条 TCP 承载连接；热连接就绪时，新代理请求直接封装为 `STREAM_OPEN`（含目标地址 + 应用首包）立即发出，**代理层附加建连延迟 = `0 ms`**；
   - 冷启动/扩容建连时：`CCS` + `ClientFinished` + `Veil-Preface` + `STREAM_OPEN` + 应用首包合并在**同一次 TCP 发送系统调用**中发出，相比传统 SOCKS5/Trojan 分步握手减少 `1 ~ 2` 个跨境 RTT。
-- **无锁并行承载扩容（Lock-Free Parallel Carrier Scaling）**：
-  - 当单条 TCP 承载连接上的活跃流达到软阈值（`SOFT_STREAMS_PER_CARRIER = 3`）时，连接池无锁并行拨号建立新 TCP 承载连接（默认池上限 `6` 条并行连接 + `60s` 本地 DNS 缓存），既享受多连接聚合内核 `BBR cwnd` 吞吐优势，又避免单连接过多子流挤占窗口。
+- **抗拨号风暴连接池与后台单路扩容（Anti-Storm Carrier Pool Scaling）**：
+  - 单条承载连接软并发阈值为 `SOFT_STREAMS_PER_CARRIER = 16`（硬上限 `64`），冷启动期间并发请求共享等待在途单次握手完成（杜绝握手期“不可见”引发的并发拨号风暴）；当存量连接达到软阈值或晋升为大象流车道（`is_bulk_lane`）时，前台请求仍 `0 ms` 复用现有热连接，同时后台单路异步补充 1 条干净承载连接。
+- **8 帧浅数据队列 + 高优控制帧分道 + 内核低水位套接字（Eliminating HoL Bufferbloat）**：
+  - 客户端与服务端数据出站通道严格限制为 **`8` 帧浅队列**（`CARRIER_DATA_QUEUE_CAP = 8`），并将 `STREAM_WINDOW`、`STREAM_RST`、`CARRIER_CHAFF` DPD 探针/应答及 `CARRIER_GOAWAY` 分离至独立高优控制通道优先写出；同时在 Linux 承载套接字显式启用 `TCP_CONGESTION="bbr"`、`TCP_NOTSENT_LOWAT=128KB`、`TCP_USER_TIMEOUT=18s` 与 `SO_KEEPALIVE`，从应用层与内核层双重根治大流下载时的队头阻塞。
 - **全双工读写分离与异步取消安全（Cancellation-Safe Full-Duplex Split）**：
   - 客户端与服务端的 TLS 1.3 承载层均拆分为独立的 `Tls13ReadHalf`（配备 `64 KB` 预分配缓冲、一次 `32 KB` 系统调用批量解包多条 TLS 记录，且**绝不置于 `tokio::select!` 分支中**）与 `Tls13WriteHalf`（批量合并写出与按需 DPD 定时器），从根源上杜绝异步 `select!` 取消半读 TLS 记录引发的字节丢失与 `bad_record_mac` 断流。
 
@@ -89,10 +91,11 @@ stateDiagram-v2
 
 > **路由器低内存保护线（Hard Memory Ceiling）**：在 `profile = "router"` 预设下，缓冲池硬上限锁定为 **`8 MB`**（整个客户端进程常驻物理内存 RSS 稳定在 **`< 14 MB`**）。当全局缓冲池使用率达 `85%` 时，自动暂停发放额外大窗口扩容信用，从物理机制上**彻底杜绝大流量下载触发路由器 Linux OOM Killer**。
 
-### 3.2 流级高带宽时延积信用窗口背压（Per-Stream High-BDP Credit Flow Control）
+### 3.2 按字节窗口保护的无界流通道与自适应 BDP 扩容（Byte-Bounded Flow Control & Auto-BDP Scaling）
 
-- 每条子流初始接收窗口提升为 **`2048 KB (2 MB)`**（在 `150 ms` 跨海高 RTT 链路上单流即可跑满 `> 100 Mbps`，多流聚合轻松跑满百兆/千兆宽带），并在每消费 `256 KB` 数据后通过非阻塞通道批量回发一次 `STREAM_WINDOW` 信用增量。
-- 下行子流分发采用大容量非阻塞投递（`try_send`），即使局域网内某台旧手机 Wi-Fi 信号极差导致单流接收停滞，也只会通过流级窗口背压暂停服务端对该单一子流的读取，**绝不会反压阻塞同承载连接上的其他活跃子流，也不会在路由器内存中无限堆积数据**。
+- 每条子流初始接收窗口为 **`2048 KB (2 MB)`**；当接收端持续快速排空（本地积压 `<= 128 KB` 的快速消费者）时，窗口按 BDP 自动倍增扩容至 **`8 MB ~ 16 MB`**（在 `250 ms` 跨洋高延迟链路上单流理论吞吐上限提升至 `512 Mbps`），而慢消费者与短请求仍保持 `2 MB` 低内存占用。
+- 子流事件投递采用**无界通道（`unbounded_channel`）配合字节级 `queued_bytes` 硬护栏**（而非固定条数通道），彻底消除小包分片叠加慢消费者暂停读取时的通道溢出丢流，恢复读取后表现与原生直连 TCP 完全一致。
+- 当承载死亡、收到 `STREAM_RST` 或下行异常中断（非正常 `FIN` 半关闭）时，下行协程立即关闭本地写半部并通过 `Notify` 打断上行本地读取阻塞，确保本地应用在毫秒至数秒内立即收到 EOF 且零流槽位泄漏。
 
 ### 3.3 零心跳特征的「按需死链检测」与秒级对冲自愈（On-Demand DPD & Hedging）
 

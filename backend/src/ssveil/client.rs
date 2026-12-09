@@ -119,6 +119,8 @@ struct TcpCarrierHandle {
     is_bulk_lane: Arc<AtomicBool>,
     /// DPD 探测在途标记（收到任意下行字节立即自动恢复为 `false`，绝不永久毒化承载连接）
     suspect: Arc<AtomicBool>,
+    /// 闲置 >= 25s 后首次复用唤醒快速探针请求标记（1s 快速裁决，不等常规 2.2s 静默期）
+    wake_probe_pending: AtomicBool,
     draining: Arc<AtomicBool>,
     goaway_sent: AtomicBool,
     dead: Arc<AtomicBool>,
@@ -175,6 +177,14 @@ impl TcpCarrierHandle {
             self.first_wait_ms
                 .store(self.now_rel_ms(), Ordering::Release);
         }
+    }
+
+    fn idle_silent_ms(&self) -> u64 {
+        let last_io = self
+            .last_rx_ms
+            .load(Ordering::Acquire)
+            .max(self.last_tx_ms.load(Ordering::Acquire));
+        self.now_rel_ms().saturating_sub(last_io)
     }
 
     #[inline]
@@ -735,15 +745,15 @@ impl VeilClientPool {
         target: TargetAddr,
         initial_payload: &[u8],
     ) -> Result<(), String> {
-        let mut shaper = StreamShaper::new(self.cfg.shaping, false);
-        let mut tmp_addr = Vec::with_capacity(32);
-        target.encode_into(&mut tmp_addr)?;
-        let raw_open_len = 6 + 2 + tmp_addr.len() + initial_payload.len();
-        let (pad_len, nodelay) = shaper.plan_open_padding(raw_open_len, initial_payload);
+        for try_idx in 0..2usize {
+            let mut shaper = StreamShaper::new(self.cfg.shaping, false);
+            let mut tmp_addr = Vec::with_capacity(32);
+            target.encode_into(&mut tmp_addr)?;
+            let raw_open_len = 6 + 2 + tmp_addr.len() + initial_payload.len();
+            let (pad_len, nodelay) = shaper.plan_open_padding(raw_open_len, initial_payload);
 
-        let target_cl = target.clone();
-        let (carrier, stream_id, rx_ev, queued_bytes, opened_in_1rtt) = self
-            .acquire_carrier_or_dial(|sid| {
+            let target_cl = target.clone();
+            let acq_fut = self.acquire_carrier_or_dial(|sid| {
                 VeilFrame::stream_open(
                     sid,
                     DEFAULT_INIT_WINDOW_KB,
@@ -752,232 +762,282 @@ impl VeilClientPool {
                     pad_len,
                     nodelay,
                 )
-            })
-            .await?;
-
-        if !opened_in_1rtt {
-            let open_frame = VeilFrame::stream_open(
-                stream_id,
-                DEFAULT_INIT_WINDOW_KB,
-                &target,
-                initial_payload,
-                pad_len,
-                nodelay,
-            )?;
-            if carrier.data_tx.send(open_frame).await.is_err() {
-                self.cleanup_stream_slot(&carrier, stream_id, true);
-                return Err("承载连接发送队列已关闭".to_string());
-            }
-        }
-
-        let init_win_bytes = (DEFAULT_INIT_WINDOW_KB as usize) * 1024;
-        let max_auto_win = self.max_stream_auto_window_bytes().max(init_win_bytes);
-        let send_credit = Arc::new(AtomicUsize::new(init_win_bytes));
-        let credit_notify = Arc::new(Notify::new());
-        let waiting_first_rx = Arc::new(AtomicBool::new(true));
-        let stream_bytes = Arc::new(AtomicUsize::new(initial_payload.len()));
-
-        // 异常断流双向联动：当承载死亡、收到 RST 或写本地失败时，立即唤醒并终止读本地 socket 的上行协程
-        let abort_uplink = Arc::new(Notify::new());
-        let uplink_aborted = Arc::new(AtomicBool::new(false));
-
-        let (mut l_read, mut l_write) = local_io.split();
-        let data_tx_up = carrier.data_tx.clone();
-        let ctrl_tx_up = carrier.ctrl_tx.clone();
-        let ctrl_tx_win = carrier.ctrl_tx.clone();
-        let slab_up = Arc::clone(&self.slab);
-        let send_credit_up = Arc::clone(&send_credit);
-        let credit_notify_up = Arc::clone(&credit_notify);
-        let stream_bytes_up = Arc::clone(&stream_bytes);
-        let is_bulk_up = Arc::clone(&carrier.is_bulk_lane);
-        let total_carrier_up = Arc::clone(&carrier.total_bytes);
-        let dead_flag = Arc::clone(&carrier.dead);
-        let abort_uplink_rx = Arc::clone(&abort_uplink);
-        let uplink_aborted_rx = Arc::clone(&uplink_aborted);
-        let pool_for_up = Arc::clone(self);
-
-        let uplink = async move {
-            let mut buf = slab_up.checkout(32768);
-            loop {
-                let abort_fut = abort_uplink_rx.notified();
-                if uplink_aborted_rx.load(Ordering::Acquire) {
-                    break;
+            });
+            let (carrier, stream_id, rx_ev, queued_bytes, opened_in_1rtt) = if try_idx == 0 {
+                acq_fut.await?
+            } else {
+                // 死链无损重放拨号采用 1.8s 快速超时：若仅旧连接死于 NAT 则 ~150ms 秒恢复；若整网断网则快速失败返回 EOF
+                match tokio::time::timeout(Duration::from_millis(1800), acq_fut).await {
+                    Ok(Ok(v)) => v,
+                    Ok(Err(e)) => return Err(e),
+                    Err(_) => return Err("重放新建承载握手超时".to_string()),
                 }
-                let read_res = tokio::select! {
-                    biased;
-                    _ = abort_fut => break,
-                    r = l_read.read(&mut buf) => r,
-                };
-                match read_res {
-                    Ok(0) => {
-                        let _ = data_tx_up.send(VeilFrame::stream_fin(stream_id)).await;
+            };
+
+            if !opened_in_1rtt {
+                // 若复用的热连接已静默闲置 >= 25 秒（可能跨越光猫/运营商 NAT 老化边界），同包顺带捎带快速活性探针（1s 内快速裁决）
+                if carrier.idle_silent_ms() >= 25_000
+                    && !carrier.wake_probe_pending.swap(true, Ordering::AcqRel)
+                {
+                    let chaff_len = rand::thread_rng().gen_range(64..=160);
+                    let _ = carrier.ctrl_tx.send(CarrierCtrlCmd::Frame(
+                        VeilFrame::carrier_chaff(chaff_len, true),
+                    ));
+                }
+
+                let open_frame = VeilFrame::stream_open(
+                    stream_id,
+                    DEFAULT_INIT_WINDOW_KB,
+                    &target,
+                    initial_payload,
+                    pad_len,
+                    nodelay,
+                )?;
+                if carrier.data_tx.send(open_frame).await.is_err() {
+                    self.cleanup_stream_slot(&carrier, stream_id, true);
+                    if try_idx == 0 {
+                        continue;
+                    }
+                    return Err("承载连接发送队列已关闭".to_string());
+                }
+            }
+
+            let init_win_bytes = (DEFAULT_INIT_WINDOW_KB as usize) * 1024;
+            let max_auto_win = self.max_stream_auto_window_bytes().max(init_win_bytes);
+            let send_credit = Arc::new(AtomicUsize::new(init_win_bytes));
+            let credit_notify = Arc::new(Notify::new());
+            let waiting_first_rx = Arc::new(AtomicBool::new(true));
+            let stream_bytes = Arc::new(AtomicUsize::new(initial_payload.len()));
+            let uplink_extra_read = Arc::new(AtomicUsize::new(0));
+            let should_replay = Arc::new(AtomicBool::new(false));
+
+            // 异常断流双向联动：当承载死亡、收到 RST 或写本地失败时，立即唤醒并终止读本地 socket 的上行协程
+            let abort_uplink = Arc::new(Notify::new());
+            let uplink_aborted = Arc::new(AtomicBool::new(false));
+
+            let (mut l_read, mut l_write) = local_io.split();
+            let data_tx_up = carrier.data_tx.clone();
+            let ctrl_tx_up = carrier.ctrl_tx.clone();
+            let ctrl_tx_win = carrier.ctrl_tx.clone();
+            let slab_up = Arc::clone(&self.slab);
+            let send_credit_up = Arc::clone(&send_credit);
+            let credit_notify_up = Arc::clone(&credit_notify);
+            let stream_bytes_up = Arc::clone(&stream_bytes);
+            let uplink_extra_up = Arc::clone(&uplink_extra_read);
+            let is_bulk_up = Arc::clone(&carrier.is_bulk_lane);
+            let total_carrier_up = Arc::clone(&carrier.total_bytes);
+            let dead_flag = Arc::clone(&carrier.dead);
+            let carrier_for_down = Arc::clone(&carrier);
+            let abort_uplink_rx = Arc::clone(&abort_uplink);
+            let uplink_aborted_rx = Arc::clone(&uplink_aborted);
+            let pool_for_up = Arc::clone(self);
+
+            let uplink = async move {
+                let mut buf = slab_up.checkout(32768);
+                loop {
+                    let abort_fut = abort_uplink_rx.notified();
+                    if uplink_aborted_rx.load(Ordering::Acquire) {
                         break;
                     }
-                    Ok(n) => {
-                        while send_credit_up.load(Ordering::Acquire) == 0 {
-                            if dead_flag.load(Ordering::Acquire)
-                                || uplink_aborted_rx.load(Ordering::Acquire)
-                            {
-                                slab_up.checkin(buf);
-                                return;
-                            }
-                            let a_fut = abort_uplink_rx.notified();
-                            let c_fut = credit_notify_up.notified();
-                            if uplink_aborted_rx.load(Ordering::Acquire) {
-                                slab_up.checkin(buf);
-                                return;
-                            }
-                            tokio::select! {
-                                biased;
-                                _ = a_fut => {
+                    let read_res = tokio::select! {
+                        biased;
+                        _ = abort_fut => break,
+                        r = l_read.read(&mut buf) => r,
+                    };
+                    match read_res {
+                        Ok(0) => {
+                            let _ = data_tx_up.send(VeilFrame::stream_fin(stream_id)).await;
+                            break;
+                        }
+                        Ok(n) => {
+                            uplink_extra_up.fetch_add(n, Ordering::AcqRel);
+                            while send_credit_up.load(Ordering::Acquire) == 0 {
+                                if dead_flag.load(Ordering::Acquire)
+                                    || uplink_aborted_rx.load(Ordering::Acquire)
+                                {
                                     slab_up.checkin(buf);
                                     return;
                                 }
-                                _ = tokio::time::timeout(Duration::from_millis(150), c_fut) => {}
-                            }
-                        }
-                        let _ = send_credit_up.fetch_update(
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                            |cur| Some(cur.saturating_sub(n)),
-                        );
-
-                        let cum = stream_bytes_up.fetch_add(n, Ordering::Relaxed) + n;
-                        if cum >= ELEPHANT_FLOW_BYTES && !is_bulk_up.swap(true, Ordering::Relaxed) {
-                            pool_for_up.trigger_background_scale_tcp();
-                        }
-                        total_carrier_up.fetch_add(n as u64, Ordering::Relaxed);
-
-                        let shaped = shaper.shape_data(stream_id, &buf[..n], false);
-                        for f in shaped.frames {
-                            let a_fut = abort_uplink_rx.notified();
-                            if uplink_aborted_rx.load(Ordering::Acquire) {
-                                slab_up.checkin(buf);
-                                return;
-                            }
-                            tokio::select! {
-                                biased;
-                                _ = a_fut => {
+                                let a_fut = abort_uplink_rx.notified();
+                                let c_fut = credit_notify_up.notified();
+                                if uplink_aborted_rx.load(Ordering::Acquire) {
                                     slab_up.checkin(buf);
                                     return;
                                 }
-                                s_res = data_tx_up.send(f) => {
-                                    if s_res.is_err() {
+                                tokio::select! {
+                                    biased;
+                                    _ = a_fut => {
                                         slab_up.checkin(buf);
                                         return;
+                                    }
+                                    _ = tokio::time::timeout(Duration::from_millis(150), c_fut) => {}
+                                }
+                            }
+                            let _ = send_credit_up.fetch_update(
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                                |cur| Some(cur.saturating_sub(n)),
+                            );
+
+                            let cum = stream_bytes_up.fetch_add(n, Ordering::Relaxed) + n;
+                            if cum >= ELEPHANT_FLOW_BYTES
+                                && !is_bulk_up.swap(true, Ordering::Relaxed)
+                            {
+                                pool_for_up.trigger_background_scale_tcp();
+                            }
+                            total_carrier_up.fetch_add(n as u64, Ordering::Relaxed);
+
+                            let shaped = shaper.shape_data(stream_id, &buf[..n], false);
+                            for f in shaped.frames {
+                                let a_fut = abort_uplink_rx.notified();
+                                if uplink_aborted_rx.load(Ordering::Acquire) {
+                                    slab_up.checkin(buf);
+                                    return;
+                                }
+                                tokio::select! {
+                                    biased;
+                                    _ = a_fut => {
+                                        slab_up.checkin(buf);
+                                        return;
+                                    }
+                                    s_res = data_tx_up.send(f) => {
+                                        if s_res.is_err() {
+                                            slab_up.checkin(buf);
+                                            return;
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
-                    Err(_) => {
-                        let _ = ctrl_tx_up.send(CarrierCtrlCmd::Frame(VeilFrame::stream_rst(
-                            stream_id, 0x00,
-                        )));
-                        break;
-                    }
-                }
-            }
-            slab_up.checkin(buf);
-        };
-
-        let send_credit_down = Arc::clone(&send_credit);
-        let credit_notify_down = Arc::clone(&credit_notify);
-        let waiting_flag_down = Arc::clone(&waiting_first_rx);
-        let inflight_counter = Arc::clone(&carrier.inflight_waiting);
-        let stream_bytes_down = Arc::clone(&stream_bytes);
-        let is_bulk_down = Arc::clone(&carrier.is_bulk_lane);
-        let total_carrier_down = Arc::clone(&carrier.total_bytes);
-        let pool_for_down = Arc::clone(self);
-
-        let downlink = async move {
-            let mut rx_ev = rx_ev;
-            let mut unacked_win: u32 = 0;
-            let mut cur_win: usize = init_win_bytes;
-            let mut fast_consumed: usize = 0;
-            let win_batch_threshold: u32 = 256 * 1024;
-            let mut clean_fin = false;
-
-            while let Some(ev) = rx_ev.recv().await {
-                if waiting_flag_down.swap(false, Ordering::AcqRel) {
-                    inflight_counter.fetch_sub(1, Ordering::AcqRel);
-                }
-                match ev {
-                    DownlinkEvent::Data(chunk) => {
-                        let clen = chunk.len();
-                        let cum = stream_bytes_down.fetch_add(clen, Ordering::Relaxed) + clen;
-                        if cum >= ELEPHANT_FLOW_BYTES
-                            && !is_bulk_down.swap(true, Ordering::Relaxed)
-                        {
-                            pool_for_down.trigger_background_scale_tcp();
-                        }
-                        total_carrier_down.fetch_add(clen as u64, Ordering::Relaxed);
-
-                        if l_write.write_all(&chunk).await.is_err() {
-                            let _ = ctrl_tx_win.send(CarrierCtrlCmd::Frame(
-                                VeilFrame::stream_rst(stream_id, 0x00),
-                            ));
+                        Err(_) => {
+                            let _ = ctrl_tx_up.send(CarrierCtrlCmd::Frame(VeilFrame::stream_rst(
+                                stream_id, 0x00,
+                            )));
                             break;
                         }
-                        let rem_queued = queued_bytes
-                            .fetch_sub(clen, Ordering::AcqRel)
-                            .saturating_sub(clen);
-                        unacked_win = unacked_win.saturating_add(clen as u32);
-
-                        // BDP 自适应窗口扩容：仅当本地消费者持续快速排空（通道积压 <= 128KB，非慢消费者）时自动倍增窗口
-                        if cur_win < max_auto_win {
-                            if rem_queued <= 128 * 1024 {
-                                fast_consumed = fast_consumed.saturating_add(clen);
-                                if fast_consumed >= cur_win / 2 {
-                                    let grow = cur_win.min(max_auto_win - cur_win);
-                                    cur_win += grow;
-                                    fast_consumed = 0;
-                                    unacked_win = unacked_win.saturating_add(grow as u32);
-                                }
-                            } else {
-                                fast_consumed = 0;
-                            }
-                        }
-
-                        if unacked_win >= win_batch_threshold {
-                            if ctrl_tx_win
-                                .send(CarrierCtrlCmd::Frame(VeilFrame::stream_window(
-                                    stream_id,
-                                    unacked_win,
-                                )))
-                                .is_ok()
-                            {
-                                unacked_win = 0;
-                            }
-                        }
-                    }
-                    DownlinkEvent::Window(inc) => {
-                        send_credit_down.fetch_add(inc as usize, Ordering::AcqRel);
-                        credit_notify_down.notify_waiters();
-                    }
-                    DownlinkEvent::Fin => {
-                        clean_fin = true;
-                        let _ = l_write.shutdown().await;
-                        break;
-                    }
-                    DownlinkEvent::Rst => {
-                        break;
                     }
                 }
-            }
+                slab_up.checkin(buf);
+            };
 
-            if !clean_fin {
-                let _ = l_write.shutdown().await;
-                uplink_aborted.store(true, Ordering::Release);
-                abort_uplink.notify_waiters();
-            }
-            send_credit_down.fetch_add(MAX_AUTO_WINDOW_BYTES, Ordering::AcqRel);
-            credit_notify_down.notify_waiters();
-        };
+            let send_credit_down = Arc::clone(&send_credit);
+            let credit_notify_down = Arc::clone(&credit_notify);
+            let waiting_flag_down = Arc::clone(&waiting_first_rx);
+            let inflight_counter = Arc::clone(&carrier.inflight_waiting);
+            let stream_bytes_down = Arc::clone(&stream_bytes);
+            let is_bulk_down = Arc::clone(&carrier.is_bulk_lane);
+            let total_carrier_down = Arc::clone(&carrier.total_bytes);
+            let should_replay_down = Arc::clone(&should_replay);
+            let pool_for_down = Arc::clone(self);
 
-        tokio::join!(uplink, downlink);
-        let still_waiting = waiting_first_rx.swap(false, Ordering::AcqRel);
-        self.cleanup_stream_slot(&carrier, stream_id, still_waiting);
+            let downlink = async move {
+                let mut rx_ev = rx_ev;
+                let mut unacked_win: u32 = 0;
+                let mut cur_win: usize = init_win_bytes;
+                let mut fast_consumed: usize = 0;
+                let win_batch_threshold: u32 = 256 * 1024;
+                let mut clean_fin = false;
+                let mut got_any_ev = false;
+
+                while let Some(ev) = rx_ev.recv().await {
+                    got_any_ev = true;
+                    if waiting_flag_down.swap(false, Ordering::AcqRel) {
+                        inflight_counter.fetch_sub(1, Ordering::AcqRel);
+                    }
+                    match ev {
+                        DownlinkEvent::Data(chunk) => {
+                            let clen = chunk.len();
+                            let cum = stream_bytes_down.fetch_add(clen, Ordering::Relaxed) + clen;
+                            if cum >= ELEPHANT_FLOW_BYTES
+                                && !is_bulk_down.swap(true, Ordering::Relaxed)
+                            {
+                                pool_for_down.trigger_background_scale_tcp();
+                            }
+                            total_carrier_down.fetch_add(clen as u64, Ordering::Relaxed);
+
+                            if l_write.write_all(&chunk).await.is_err() {
+                                let _ = ctrl_tx_win.send(CarrierCtrlCmd::Frame(
+                                    VeilFrame::stream_rst(stream_id, 0x00),
+                                ));
+                                break;
+                            }
+                            let rem_queued = queued_bytes
+                                .fetch_sub(clen, Ordering::AcqRel)
+                                .saturating_sub(clen);
+                            unacked_win = unacked_win.saturating_add(clen as u32);
+
+                            // BDP 自适应窗口扩容：仅当本地消费者持续快速排空（通道积压 <= 128KB，非慢消费者）时自动倍增窗口
+                            if cur_win < max_auto_win {
+                                if rem_queued <= 128 * 1024 {
+                                    fast_consumed = fast_consumed.saturating_add(clen);
+                                    if fast_consumed >= cur_win / 2 {
+                                        let grow = cur_win.min(max_auto_win - cur_win);
+                                        cur_win += grow;
+                                        fast_consumed = 0;
+                                        unacked_win = unacked_win.saturating_add(grow as u32);
+                                    }
+                                } else {
+                                    fast_consumed = 0;
+                                }
+                            }
+
+                            if unacked_win >= win_batch_threshold {
+                                if ctrl_tx_win
+                                    .send(CarrierCtrlCmd::Frame(VeilFrame::stream_window(
+                                        stream_id,
+                                        unacked_win,
+                                    )))
+                                    .is_ok()
+                                {
+                                    unacked_win = 0;
+                                }
+                            }
+                        }
+                        DownlinkEvent::Window(inc) => {
+                            send_credit_down.fetch_add(inc as usize, Ordering::AcqRel);
+                            credit_notify_down.notify_waiters();
+                        }
+                        DownlinkEvent::Fin => {
+                            clean_fin = true;
+                            let _ = l_write.shutdown().await;
+                            break;
+                        }
+                        DownlinkEvent::Rst => {
+                            break;
+                        }
+                    }
+                }
+
+                // 若复用的旧承载连接在返回任何字节前死于 NAT 黑洞，且本地上行尚未消费额外字节（仅发送了幂等 STREAM_OPEN）：
+                // 不关闭本地套接字，直接无损迁移至新建承载重放 STREAM_OPEN，浏览器与 Xray DNS 零报错无感恢复！
+                let can_replay = try_idx == 0
+                    && !opened_in_1rtt
+                    && !clean_fin
+                    && !got_any_ev
+                    && uplink_extra_read.load(Ordering::Acquire) == 0
+                    && carrier_for_down.dead.load(Ordering::Acquire);
+
+                if can_replay {
+                    should_replay_down.store(true, Ordering::Release);
+                    uplink_aborted.store(true, Ordering::Release);
+                    abort_uplink.notify_waiters();
+                } else if !clean_fin {
+                    let _ = l_write.shutdown().await;
+                    uplink_aborted.store(true, Ordering::Release);
+                    abort_uplink.notify_waiters();
+                }
+                send_credit_down.fetch_add(MAX_AUTO_WINDOW_BYTES, Ordering::AcqRel);
+                credit_notify_down.notify_waiters();
+            };
+
+            tokio::join!(uplink, downlink);
+            let still_waiting = waiting_first_rx.swap(false, Ordering::AcqRel);
+            self.cleanup_stream_slot(&carrier, stream_id, still_waiting);
+            if should_replay.load(Ordering::Acquire) {
+                continue;
+            }
+            break;
+        }
         Ok(())
     }
 
@@ -1115,6 +1175,7 @@ impl VeilClientPool {
             last_tx_ms: Arc::new(AtomicU64::new(0)),
             is_bulk_lane: Arc::new(AtomicBool::new(false)),
             suspect: Arc::new(AtomicBool::new(false)),
+            wake_probe_pending: AtomicBool::new(false),
             draining: Arc::new(AtomicBool::new(false)),
             goaway_sent: AtomicBool::new(false),
             dead: Arc::new(AtomicBool::new(false)),
@@ -1177,6 +1238,8 @@ impl VeilClientPool {
                 .try_into()
                 .expect("valid idle timeout"),
         ));
+        // 每 20 秒发送轻量 QUIC PING，防止家用光猫 / 运营商 NAT (30~60s) 静默回收 UDP 映射导致闲置后首请求黑洞
+        transport.keep_alive_interval(Some(Duration::from_secs(20)));
         transport.datagram_receive_buffer_size(Some(512 * 1024));
         transport.datagram_send_buffer_size(512 * 1024);
 
@@ -1414,11 +1477,11 @@ fn spawn_tcp_carrier_workers(
     // 2. 专属上行批量写入 + 零误判按需死链探测协程
     let h_write = Arc::clone(&handle);
     tokio::spawn(async move {
-        let mut dpd_ticker = tokio::time::interval(Duration::from_millis(800));
+        let mut dpd_ticker = tokio::time::interval(Duration::from_millis(400));
         dpd_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut probe_sent_at: Option<(Instant, u64)> = None;
+        let mut probe_sent_at: Option<(Instant, u64, Duration)> = None;
 
-        let idle_limit = Duration::from_secs(rand::thread_rng().gen_range(90..=150));
+        let idle_limit = Duration::from_secs(rand::thread_rng().gen_range(180..=240));
         let mut last_activity = Instant::now();
         let mut batch_bytes = Vec::with_capacity(32768);
 
@@ -1477,15 +1540,22 @@ fn spawn_tcp_carrier_workers(
                     // 以「最近收到下行时刻」与「当前挂起流开始等待时刻」的较新值为基准，杜绝空闲后首个慢源站请求误触发 DPD！
                     let silence_baseline = cur_last_rx.max(wait_anchor);
 
-                    if let Some((sent_t, rx_before_probe)) = probe_sent_at {
+                    if h_write.wake_probe_pending.swap(false, Ordering::AcqRel)
+                        && probe_sent_at.is_none()
+                    {
+                        // 闲置 >=25s 唤醒已随 STREAM_OPEN 捎带发出 CHAFF 探针，启用 1000ms 快速裁决窗口
+                        probe_sent_at = Some((Instant::now(), cur_last_rx, Duration::from_millis(1000)));
+                    }
+
+                    if let Some((sent_t, rx_before_probe, probe_timeout)) = probe_sent_at {
                         if cur_last_rx > rx_before_probe || waiting == 0 {
                             probe_sent_at = None;
                             h_write.suspect.store(false, Ordering::Release);
                             if waiting > 0 {
                                 h_write.first_wait_ms.store(h_write.now_rel_ms(), Ordering::Release);
                             }
-                        } else if sent_t.elapsed() >= Duration::from_millis(1600) {
-                            // 探测发出 1600ms 仍无任何响应 -> 确认为死链黑洞，退出循环执行 teardown
+                        } else if sent_t.elapsed() >= probe_timeout {
+                            // 探测超时仍无任何响应 -> 确认为死链黑洞，退出循环执行 teardown（触发无损重放）
                             break;
                         }
                     } else if waiting > 0 {
@@ -1493,7 +1563,8 @@ fn spawn_tcp_carrier_workers(
                         if silent_ms >= 2200 {
                             // 仅置可恢复的 suspect（绝不置永久 draining！收到探测回包后自动清除 suspect）
                             h_write.suspect.store(true, Ordering::Release);
-                            probe_sent_at = Some((Instant::now(), cur_last_rx));
+                            probe_sent_at =
+                                Some((Instant::now(), cur_last_rx, Duration::from_millis(1600)));
                             let chaff_len = rand::thread_rng().gen_range(64..=200);
                             let probe = VeilFrame::carrier_chaff(chaff_len, true).to_bytes();
                             let res = if let Some(cipher) = c2s_inner.as_mut() {
@@ -1825,6 +1896,8 @@ async fn handle_socks5_udp_associate(
 
     let mut client_udp_peer: Option<SocketAddr> = None;
     let mut last_up_target: Option<TargetAddr> = None;
+    let mut last_up_sent_at: Option<Instant> = None;
+    let mut compressed_streak: u32 = 0;
     let mut last_down_target: Option<TargetAddr> = None;
     let mut ubuf = vec![0u8; 4096];
     let mut ctrl_buf = [0u8; 16];
@@ -1841,11 +1914,20 @@ async fn handle_socks5_udp_associate(
                 let Ok((n, src)) = res else { break };
                 client_udp_peer = Some(src);
                 if let Ok((dst, payload)) = parse_socks5_udp_packet(&ubuf[..n]) {
-                    let send_addr = if last_up_target.as_ref() == Some(&dst) {
-                        None
-                    } else {
+                    // 距上次发包 >= 12 秒（早于服务端 25s/180s 空闲淘汰阈值）或每满 32 包强制重带一次完整目标地址，
+                    // 彻底根治闲置后服务端淘汰 UDP 关联导致的压缩头 addr_opt==None 静默吞包黑洞！
+                    let need_full_addr = last_up_target.as_ref() != Some(&dst)
+                        || last_up_sent_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(12))
+                        || compressed_streak >= 32;
+                    let send_addr = if need_full_addr {
                         last_up_target = Some(dst.clone());
+                        last_up_sent_at = Some(Instant::now());
+                        compressed_streak = 0;
                         Some(&dst)
+                    } else {
+                        last_up_sent_at = Some(Instant::now());
+                        compressed_streak += 1;
+                        None
                     };
                     let pad = if payload.len() < 64 {
                         rand::thread_rng().gen_range(16..=64)
@@ -1859,7 +1941,11 @@ async fn handle_socks5_udp_associate(
                     }
                 }
             }
-            Some((src_addr_opt, dgram)) = u_rx.recv() => {
+            ev_opt = u_rx.recv() => {
+                let Some((src_addr_opt, dgram)) = ev_opt else {
+                    // 底层承载连接已关闭：立即退出并断开本地 SOCKS5 tcp_ctrl，拒绝残留僵尸 UDP 会话！
+                    break;
+                };
                 if let Some(a) = src_addr_opt {
                     last_down_target = Some(a);
                 }

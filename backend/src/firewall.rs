@@ -365,87 +365,7 @@ impl FirewallEngine {
         }
 
         // 3. Build atomic iptables-restore --noflush ruleset (*mangle + *filter)
-        let mut ipt_payload = String::new();
-        ipt_payload.push_str("*mangle\n");
-        ipt_payload.push_str(":SHELLXRAY_DIVERT - [0:0]\n");
-        ipt_payload.push_str(":SHELLXRAY_PRE - [0:0]\n");
-        ipt_payload.push_str("-F SHELLXRAY_DIVERT\n");
-        ipt_payload.push_str("-F SHELLXRAY_PRE\n");
-        ipt_payload.push_str("-A SHELLXRAY_DIVERT -j MARK --set-xmark 0x197/0xfff\n");
-        ipt_payload.push_str("-A SHELLXRAY_DIVERT -j ACCEPT\n");
-
-        // Only intercept packets entering from LAN interface
-        ipt_payload.push_str(&format!(
-            "-A SHELLXRAY_PRE ! -i {} -j RETURN\n",
-            self.lan_iface
-        ));
-        // Bypass NTP (UDP 123) and local DNS (53 - handled via dnsmasq)
-        ipt_payload.push_str("-A SHELLXRAY_PRE -p udp --dport 123 -j RETURN\n");
-        ipt_payload.push_str("-A SHELLXRAY_PRE -p udp --dport 53 -j RETURN\n");
-        ipt_payload.push_str("-A SHELLXRAY_PRE -p tcp --dport 53 -j RETURN\n");
-        // Hardcoded RFC1918/multicast guard BEFORE ipset so LAN SSH (:22), Xiaomi admin (:80),
-        // ShellXray (:8090), and upstream modem (192.168.1.1) stay 100% reachable even if ipset is flushed
-        for local_net in [
-            "127.0.0.0/8",
-            "10.0.0.0/8",
-            "172.16.0.0/12",
-            "192.168.0.0/16",
-            "169.254.0.0/16",
-            "224.0.0.0/4",
-            "255.255.255.255/32",
-        ] {
-            ipt_payload.push_str(&format!("-A SHELLXRAY_PRE -d {local_net} -j RETURN\n"));
-        }
-        // Bypass LAN / reserved / proxy server IPs
-        ipt_payload.push_str(
-            "-A SHELLXRAY_PRE -m set --match-set shellxray_bypass4 dst -j RETURN\n",
-        );
-
-        // Per-device MAC direct whitelist (preserves NAT type for consoles / IoT)
-        for dp in &cfg.device_policies {
-            if dp.enabled && dp.action == DeviceAction::Direct && is_valid_mac(&dp.mac) {
-                ipt_payload.push_str(&format!(
-                    "-A SHELLXRAY_PRE -m mac --mac-source {} -j RETURN\n",
-                    dp.mac
-                ));
-            }
-        }
-
-        // Bypass CN IP set when in BypassCn mode
-        if cfg.routing_mode == RoutingMode::BypassCn {
-            ipt_payload.push_str(
-                "-A SHELLXRAY_PRE -m set --match-set shellxray_cn4 dst -j RETURN\n",
-            );
-        }
-
-        // Intercept TCP + UDP via TPROXY
-        ipt_payload.push_str(&format!(
-            "-A SHELLXRAY_PRE -p tcp -j TPROXY --on-port {} --tproxy-mark 0x197/0xfff\n",
-            cfg.tproxy_port
-        ));
-        ipt_payload.push_str(&format!(
-            "-A SHELLXRAY_PRE -p udp -j TPROXY --on-port {} --tproxy-mark 0x197/0xfff\n",
-            cfg.tproxy_port
-        ));
-        ipt_payload.push_str("COMMIT\n");
-
-        // Optional foreign QUIC (UDP 443) REJECT in *filter so browsers fall back to TCP TLS
-        ipt_payload.push_str("*filter\n");
-        ipt_payload.push_str(":SHELLXRAY_FWD - [0:0]\n");
-        ipt_payload.push_str(":SHELLXRAY_IN - [0:0]\n");
-        ipt_payload.push_str("-F SHELLXRAY_FWD\n");
-        ipt_payload.push_str("-F SHELLXRAY_IN\n");
-        for rule in input_guard_rules("SHELLXRAY_IN", &self.lan_iface, &guarded_ports(cfg)) {
-            ipt_payload.push_str(&rule);
-            ipt_payload.push('\n');
-        }
-        if cfg.block_quic_foreign {
-            ipt_payload.push_str(&format!(
-                "-A SHELLXRAY_FWD -i {} -p udp --dport 443 -m set ! --match-set shellxray_bypass4 dst -m set ! --match-set shellxray_cn4 dst -j REJECT --reject-with icmp-port-unreachable\n",
-                self.lan_iface
-            ));
-        }
-        ipt_payload.push_str("COMMIT\n");
+        let ipt_payload = build_ipv4_iptables_payload(&self.lan_iface, cfg);
 
         pipe_command(&self.ipt_restore_bin, &["--noflush"], &ipt_payload).map_err(|e| {
             self.cleanup();
@@ -683,6 +603,109 @@ fn is_valid_mac(mac: &str) -> bool {
         && parts
             .iter()
             .all(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// 生成 IPv4 `*mangle` + `*filter` 原子 `iptables-restore` 规则体。
+/// 关键顺序：当开启 `block_quic_foreign`（且非全局直连模式）时，必须在 `*mangle SHELLXRAY_PRE` 的
+/// `UDP TPROXY` **之前**将非直连/非国内的 `UDP 443` `RETURN` 放行至 `*filter FORWARD` (`SHELLXRAY_FWD`)，
+/// 否则被 TPROXY 打上 `0x197` 标记的包会经策略路由表 `197` (`local`) 进入 `INPUT` 链，导致 `FORWARD` 链的
+/// `REJECT` 规则永远匹配不到，浏览器会在闲置后的失效 QUIC 会话上傻等数秒超时！
+pub(crate) fn build_ipv4_iptables_payload(lan_iface: &str, cfg: &AppConfig) -> String {
+    let suppress_quic = cfg.block_quic_foreign && cfg.routing_mode != RoutingMode::Direct;
+
+    let mut ipt_payload = String::new();
+    ipt_payload.push_str("*mangle\n");
+    ipt_payload.push_str(":SHELLXRAY_DIVERT - [0:0]\n");
+    ipt_payload.push_str(":SHELLXRAY_PRE - [0:0]\n");
+    ipt_payload.push_str("-F SHELLXRAY_DIVERT\n");
+    ipt_payload.push_str("-F SHELLXRAY_PRE\n");
+    ipt_payload.push_str("-A SHELLXRAY_DIVERT -j MARK --set-xmark 0x197/0xfff\n");
+    ipt_payload.push_str("-A SHELLXRAY_DIVERT -j ACCEPT\n");
+
+    // Only intercept packets entering from LAN interface
+    ipt_payload.push_str(&format!("-A SHELLXRAY_PRE ! -i {lan_iface} -j RETURN\n"));
+    // Bypass NTP (UDP 123) and local DNS (53 - handled via dnsmasq)
+    ipt_payload.push_str("-A SHELLXRAY_PRE -p udp --dport 123 -j RETURN\n");
+    ipt_payload.push_str("-A SHELLXRAY_PRE -p udp --dport 53 -j RETURN\n");
+    ipt_payload.push_str("-A SHELLXRAY_PRE -p tcp --dport 53 -j RETURN\n");
+    // Hardcoded RFC1918/multicast guard BEFORE ipset so LAN SSH (:22), Xiaomi admin (:80),
+    // ShellXray (:8090), and upstream modem (192.168.1.1) stay 100% reachable even if ipset is flushed
+    for local_net in [
+        "127.0.0.0/8",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "169.254.0.0/16",
+        "224.0.0.0/4",
+        "255.255.255.255/32",
+    ] {
+        ipt_payload.push_str(&format!("-A SHELLXRAY_PRE -d {local_net} -j RETURN\n"));
+    }
+    // Bypass LAN / reserved / proxy server IPs
+    ipt_payload.push_str("-A SHELLXRAY_PRE -m set --match-set shellxray_bypass4 dst -j RETURN\n");
+
+    // Per-device MAC direct whitelist (preserves NAT type for consoles / IoT)
+    for dp in &cfg.device_policies {
+        if dp.enabled && dp.action == DeviceAction::Direct && is_valid_mac(&dp.mac) {
+            ipt_payload.push_str(&format!(
+                "-A SHELLXRAY_PRE -m mac --mac-source {} -j RETURN\n",
+                dp.mac
+            ));
+        }
+    }
+
+    // Bypass CN IP set when in BypassCn mode
+    if cfg.routing_mode == RoutingMode::BypassCn {
+        ipt_payload.push_str("-A SHELLXRAY_PRE -m set --match-set shellxray_cn4 dst -j RETURN\n");
+    }
+
+    // 若开启「拦截国外 QUIC」，在此处跳过 UDP 443 的 TPROXY 打标，使其进入 *filter SHELLXRAY_FWD 立即触发 ICMP Port Unreachable！
+    if suppress_quic {
+        ipt_payload.push_str("-A SHELLXRAY_PRE -p udp --dport 443 -j RETURN\n");
+    }
+
+    // Intercept TCP + UDP via TPROXY
+    ipt_payload.push_str(&format!(
+        "-A SHELLXRAY_PRE -p tcp -j TPROXY --on-port {} --tproxy-mark 0x197/0xfff\n",
+        cfg.tproxy_port
+    ));
+    ipt_payload.push_str(&format!(
+        "-A SHELLXRAY_PRE -p udp -j TPROXY --on-port {} --tproxy-mark 0x197/0xfff\n",
+        cfg.tproxy_port
+    ));
+    ipt_payload.push_str("COMMIT\n");
+
+    // Optional foreign QUIC (UDP 443) REJECT in *filter so browsers fall back to TCP TLS in <0.1ms
+    ipt_payload.push_str("*filter\n");
+    ipt_payload.push_str(":SHELLXRAY_FWD - [0:0]\n");
+    ipt_payload.push_str(":SHELLXRAY_IN - [0:0]\n");
+    ipt_payload.push_str("-F SHELLXRAY_FWD\n");
+    ipt_payload.push_str("-F SHELLXRAY_IN\n");
+    if suppress_quic {
+        // 兜底拦截任何已被 SHELLXRAY_DIVERT 透明 socket 捕获的存量 UDP 443 流，确保双路径 100% 秒回 ICMP Unreachable
+        ipt_payload.push_str(&format!(
+            "-A SHELLXRAY_IN -i {lan_iface} -p udp --dport 443 -m mark --mark 0x197/0xfff -j REJECT --reject-with icmp-port-unreachable\n"
+        ));
+    }
+    for rule in input_guard_rules("SHELLXRAY_IN", lan_iface, &guarded_ports(cfg)) {
+        ipt_payload.push_str(&rule);
+        ipt_payload.push('\n');
+    }
+    if suppress_quic {
+        for dp in &cfg.device_policies {
+            if dp.enabled && dp.action == DeviceAction::Direct && is_valid_mac(&dp.mac) {
+                ipt_payload.push_str(&format!(
+                    "-A SHELLXRAY_FWD -m mac --mac-source {} -j RETURN\n",
+                    dp.mac
+                ));
+            }
+        }
+        ipt_payload.push_str(&format!(
+            "-A SHELLXRAY_FWD -i {lan_iface} -p udp --dport 443 -m set ! --match-set shellxray_bypass4 dst -m set ! --match-set shellxray_cn4 dst -j REJECT --reject-with icmp-port-unreachable\n"
+        ));
+    }
+    ipt_payload.push_str("COMMIT\n");
+    ipt_payload
 }
 
 fn cmd_exists(bin: &str) -> bool {
@@ -1062,5 +1085,44 @@ mod tests {
         assert!(!is_safe_dns_domain("node01.example.com\naddress=/#/1.2.3.4"));
         assert!(!is_safe_dns_domain("-bad.com"));
         assert!(!is_safe_dns_domain("localhost"));
+    }
+
+    #[test]
+    fn block_quic_foreign_bypasses_udp_tproxy_and_rejects_with_icmp() {
+        let mut cfg = AppConfig::default();
+        cfg.routing_mode = RoutingMode::BypassCn;
+        cfg.block_quic_foreign = true;
+        cfg.device_policies.push(DevicePolicy {
+            mac: "aa:bb:cc:dd:ee:ff".to_string(),
+            remark: "console".to_string(),
+            action: DeviceAction::Direct,
+            enabled: true,
+        });
+
+        let payload = build_ipv4_iptables_payload("br-lan", &cfg);
+        let pos_cn = payload
+            .find("-A SHELLXRAY_PRE -m set --match-set shellxray_cn4 dst -j RETURN")
+            .expect("missing cn4 bypass");
+        let pos_quic_ret = payload
+            .find("-A SHELLXRAY_PRE -p udp --dport 443 -j RETURN")
+            .expect("UDP 443 must RETURN before TPROXY so it reaches filter FORWARD");
+        let pos_udp_tproxy = payload
+            .find("-A SHELLXRAY_PRE -p udp -j TPROXY")
+            .expect("missing UDP TPROXY");
+
+        assert!(pos_cn < pos_quic_ret);
+        assert!(
+            pos_quic_ret < pos_udp_tproxy,
+            "UDP 443 RETURN 必须排在 UDP TPROXY 之前，否则包会被路由至本机 INPUT 绕过 FORWARD REJECT"
+        );
+        assert!(payload.contains(
+            "-A SHELLXRAY_FWD -m mac --mac-source aa:bb:cc:dd:ee:ff -j RETURN"
+        ));
+        assert!(payload.contains(
+            "-A SHELLXRAY_FWD -i br-lan -p udp --dport 443 -m set ! --match-set shellxray_bypass4 dst -m set ! --match-set shellxray_cn4 dst -j REJECT --reject-with icmp-port-unreachable"
+        ));
+        assert!(payload.contains(
+            "-A SHELLXRAY_IN -i br-lan -p udp --dport 443 -m mark --mark 0x197/0xfff -j REJECT --reject-with icmp-port-unreachable"
+        ));
     }
 }

@@ -538,10 +538,11 @@ pub fn configure_carrier_tcp_socket(stream: &tokio::net::TcpStream) {
 
         #[cfg(target_os = "linux")]
         unsafe {
-            let idle: libc::c_int = 45;
-            let intvl: libc::c_int = 15;
+            // 20s + 5s*3 = 35s 内提前探测并剔除静默老化的 NAT 死连接（早于家用光猫常见的 60s 老化阈值）
+            let idle: libc::c_int = 20;
+            let intvl: libc::c_int = 5;
             let cnt: libc::c_int = 3;
-            let user_timeout_ms: libc::c_int = 18_000;
+            let user_timeout_ms: libc::c_int = 12_000;
             // <linux/tcp.h> TCP_NOTSENT_LOWAT = 25 (全架构通用)
             const TCP_NOTSENT_LOWAT_OPT: libc::c_int = 25;
             let notsent_lowat: libc::c_int = 128 * 1024;

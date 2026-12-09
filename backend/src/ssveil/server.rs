@@ -27,7 +27,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -496,12 +496,15 @@ impl VeilServerRuntime {
             Arc::new(StdMutex::new(HashMap::new()));
         let last_accepted_sid = Arc::new(AtomicU16::new(0));
         let peer_draining = Arc::new(AtomicBool::new(false));
+        let boot_epoch = Instant::now();
+        let last_io_ms = Arc::new(AtomicU64::new(0));
 
         // 2. 启动独立的下行批量加密写入协程（优先排空高优控制帧 + 8 帧浅队列合并写出）
         let sub_for_writer = Arc::clone(&sub_streams);
         let udp_for_writer = Arc::clone(&udp_table);
         let last_sid_for_writer = Arc::clone(&last_accepted_sid);
         let peer_draining_for_writer = Arc::clone(&peer_draining);
+        let last_io_for_writer = Arc::clone(&last_io_ms);
         let writer_handle = tokio::spawn(async move {
             // 立即发回 ServerVerify（顺带合并队列中已就绪的控制帧与下行数据帧）
             let mut first_out = s_preface_reply;
@@ -531,7 +534,6 @@ impl VeilServerRuntime {
 
             let mut idle_check = tokio::time::interval(Duration::from_secs(15));
             idle_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let mut last_io = Instant::now();
             let mut server_goaway_sent = false;
 
             loop {
@@ -553,17 +555,20 @@ impl VeilServerRuntime {
 
                     data_opt = data_rx.recv() => {
                         let Some(first_d) = data_opt else { break };
-                        last_io = Instant::now();
+                        last_io_for_writer.store(boot_epoch.elapsed().as_millis() as u64, Ordering::Release);
                         first_d.encode_into(&mut frame_batch);
                     }
 
                     _ = idle_check.tick() => {
                         evict_idle_udp_assocs(&udp_for_writer);
                         let active_cnt = sub_for_writer.lock().unwrap_or_else(|e| e.into_inner()).len();
-                        let idle_dur = last_io.elapsed();
+                        let now_ms = boot_epoch.elapsed().as_millis() as u64;
+                        let idle_dur = Duration::from_millis(
+                            now_ms.saturating_sub(last_io_for_writer.load(Ordering::Acquire)),
+                        );
 
-                        // 空闲达 150s 时提前发送 GOAWAY 通知客户端排空、不再派发新流，避免 180s 关闭瞬间新流撞上断连
-                        if active_cnt == 0 && !server_goaway_sent && idle_dur >= Duration::from_secs(150) {
+                        // 空闲达 270s 时提前发送 GOAWAY 通知客户端排空，对齐客户端 180~240s 空闲周期与 Chrome 300s 连接池
+                        if active_cnt == 0 && !server_goaway_sent && idle_dur >= Duration::from_secs(270) {
                             server_goaway_sent = true;
                             let goaway = VeilFrame::carrier_goaway(
                                 last_sid_for_writer.load(Ordering::Acquire),
@@ -578,7 +583,7 @@ impl VeilServerRuntime {
                         }
 
                         if active_cnt == 0
-                            && (idle_dur >= Duration::from_secs(180)
+                            && (idle_dur >= Duration::from_secs(300)
                                 || (peer_draining_for_writer.load(Ordering::Acquire)
                                     && idle_dur >= Duration::from_secs(15)))
                         {
@@ -611,7 +616,10 @@ impl VeilServerRuntime {
                 while frame_batch.len() < 32768 {
                     match data_rx.try_recv() {
                         Ok(nf) => {
-                            last_io = Instant::now();
+                            last_io_for_writer.store(
+                                boot_epoch.elapsed().as_millis() as u64,
+                                Ordering::Release,
+                            );
                             nf.encode_into(&mut frame_batch);
                         }
                         Err(_) => break,
@@ -661,6 +669,7 @@ impl VeilServerRuntime {
         }
 
         while let Ok(Some(chunk)) = tls_reader.read_app_data().await {
+            last_io_ms.store(boot_epoch.elapsed().as_millis() as u64, Ordering::Release);
             if let Some(cipher) = c2s_inner.as_mut() {
                 inner_rx_raw.extend_from_slice(&chunk);
                 if !drain_inner_aead_chunks(cipher, &mut inner_rx_raw, &mut decoder) {
@@ -1245,8 +1254,9 @@ async fn spawn_quic_h3_server(rt: Arc<VeilServerRuntime>, bind_addr: &str) -> Re
         .map_err(|e| format!("创建 QUIC Crypto 配置失败: {e}"))?;
     let mut transport = quinn::TransportConfig::default();
     transport.max_idle_timeout(Some(
-        Duration::from_secs(120).try_into().expect("valid timeout"),
+        Duration::from_secs(180).try_into().expect("valid timeout"),
     ));
+    transport.keep_alive_interval(Some(Duration::from_secs(25)));
     transport.datagram_receive_buffer_size(Some(256 * 1024));
     transport.datagram_send_buffer_size(256 * 1024);
 
@@ -2119,9 +2129,9 @@ mod tests {
             let mut s = socks5_connect_to(bridge_addr, hang_addr).await;
             s.write_all(b"INTO_BLACKHOLE").await.unwrap();
             let mut buf = [0u8; 64];
-            let n = tokio::time::timeout(Duration::from_secs(6), s.read(&mut buf))
+            let n = tokio::time::timeout(Duration::from_secs(8), s.read(&mut buf))
                 .await
-                .expect("黑洞下本地请求挂起超过 6 秒未关闭！")
+                .expect("黑洞下本地请求挂起超过 8 秒未关闭！")
                 .unwrap();
             assert_eq!(n, 0, "黑洞探测超时后本地必须收到 EOF");
         }
@@ -2244,5 +2254,245 @@ mod tests {
             1,
             "12 并发流在 SOFT_STREAMS_PER_CARRIER=16 下不应触发额外新建承载风暴"
         );
+    }
+
+    #[tokio::test]
+    async fn regression_stale_nat_dead_carrier_transparently_replays_first_request() {
+        // 模拟「电脑静置一段时间后旧 TCP 承载被光猫 NAT 静默老化丢弃，但网络本身正常（新连接可通）」：
+        // 用户首笔请求必须在代理池内部无损自动迁移重放到新建承载上，零报错直接拿到响应！
+        let decoy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let decoy_addr = decoy.local_addr().unwrap();
+        let ipsk = generate_psk_base64();
+        let srv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let real_srv_addr = srv_listener.local_addr().unwrap();
+        let srv_rt = VeilServerRuntime::build(VeilServerConfig {
+            listen_tcp: real_srv_addr.to_string(),
+            listen_udp: None,
+            mode: "shadow".to_string(),
+            identity_psk: ipsk.clone(),
+            users: Vec::new(),
+            fallback_dest: decoy_addr.to_string(),
+            allowed_sni: vec!["www.microsoft.com".to_string()],
+            cert_pem_path: None,
+            key_pem_path: None,
+            replay_window_sec: 90,
+            replay_filter_memory_mb: 2,
+            block_private_outbound: false,
+            bulkhead: FallbackBulkheadConfig::default(),
+        })
+        .unwrap();
+        tokio::spawn(async move {
+            let _ = srv_rt.serve_with_listener(srv_listener).await;
+        });
+
+        // 仅将第 1 条连接（conn_idx == 0）在建好后置入黑洞，后续新建连接（conn_idx >= 1）100% 正常转发
+        let freeze_first = Arc::new(AtomicBool::new(false));
+        let conn_seq = Arc::new(AtomicUsize::new(0));
+        let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = relay_listener.local_addr().unwrap();
+        let ff_cl = Arc::clone(&freeze_first);
+        let cs_cl = Arc::clone(&conn_seq);
+        tokio::spawn(async move {
+            while let Ok((c_sock, _)) = relay_listener.accept().await {
+                let idx = cs_cl.fetch_add(1, Ordering::AcqRel);
+                let ff = Arc::clone(&ff_cl);
+                tokio::spawn(async move {
+                    let Ok(s_sock) = TcpStream::connect(real_srv_addr).await else {
+                        return;
+                    };
+                    let (mut cr, mut cw) = c_sock.into_split();
+                    let (mut sr, mut sw) = s_sock.into_split();
+                    let ff1 = Arc::clone(&ff);
+                    let up = tokio::spawn(async move {
+                        let mut b = [0u8; 8192];
+                        while let Ok(n) = cr.read(&mut b).await {
+                            if n == 0 {
+                                break;
+                            }
+                            if idx == 0 && ff1.load(Ordering::Acquire) {
+                                std::future::pending::<()>().await;
+                            }
+                            if sw.write_all(&b[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    let down = tokio::spawn(async move {
+                        let mut b = [0u8; 8192];
+                        while let Ok(n) = sr.read(&mut b).await {
+                            if n == 0 {
+                                break;
+                            }
+                            if idx == 0 && ff.load(Ordering::Acquire) {
+                                std::future::pending::<()>().await;
+                            }
+                            if cw.write_all(&b[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    let _ = tokio::join!(up, down);
+                });
+            }
+        });
+
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = target_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut req = [0u8; 64];
+                    let n = s.read(&mut req).await.unwrap_or(0);
+                    if n > 0 {
+                        let _ = s.write_all(b"SEAMLESS_REPLAY_200").await;
+                    }
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+
+        let pool = VeilClientPool::new(VeilClientConfig {
+            server_host: "127.0.0.1".to_string(),
+            server_port: relay_addr.port(),
+            credential: ipsk,
+            mode: VeilDeployMode::Shadow,
+            sni: "www.microsoft.com".to_string(),
+            fingerprint: "chrome".to_string(),
+            enable_h2_tcp: true,
+            enable_h3_quic: false,
+            force_inner_aead: false,
+            shaping: ShapingProfile::Balanced,
+            pinned_cert_sha256: Vec::new(),
+            verify_cert_name: String::new(),
+            so_mark: None,
+            max_carriers: 2,
+            buffer_pool_mb: 8,
+        })
+        .unwrap();
+        let (bridge_addr, _stop) = pool
+            .spawn_local_mixed_bridge("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+
+        for _ in 0..30 {
+            if pool.active_tcp_carrier_count().await == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(pool.active_tcp_carrier_count().await, 1);
+
+        // 模拟第 1 条连接在静置期间被 NAT 静默冻结（黑洞），随后浏览器发起首笔请求
+        freeze_first.store(true, Ordering::Release);
+        let mut s = socks5_connect_to(bridge_addr, target_addr).await;
+        s.write_all(b"GET /search?q=test HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut out = Vec::new();
+        tokio::time::timeout(Duration::from_secs(7), s.read_to_end(&mut out))
+            .await
+            .expect("旧连接黑洞时无损重放超时")
+            .unwrap();
+        assert_eq!(
+            out, b"SEAMLESS_REPLAY_200",
+            "旧连接黑洞时应自动在池内新建连接无损重放首包，向浏览器返回完整响应而非报错断开"
+        );
+    }
+
+    #[tokio::test]
+    async fn regression_udp_associate_address_refresh_and_carrier_close_no_zombie() {
+        // 验证 SOCKS5 UDP ASSOCIATE：
+        // 1. 连续 > 32 个发往同一目标的 UDP 包会自动刷新完整 TargetAddr 并正常往返；
+        // 2. 当底层承载断开时，本地 SOCKS5 tcp_ctrl 立即收到 EOF 关闭（不残留僵尸 UDP 会话）。
+        let decoy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let decoy_addr = decoy.local_addr().unwrap();
+        let ipsk = generate_psk_base64();
+        let srv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = srv_listener.local_addr().unwrap();
+        let srv_rt = VeilServerRuntime::build(VeilServerConfig {
+            listen_tcp: srv_addr.to_string(),
+            listen_udp: None,
+            mode: "shadow".to_string(),
+            identity_psk: ipsk.clone(),
+            users: Vec::new(),
+            fallback_dest: decoy_addr.to_string(),
+            allowed_sni: vec!["www.microsoft.com".to_string()],
+            cert_pem_path: None,
+            key_pem_path: None,
+            replay_window_sec: 90,
+            replay_filter_memory_mb: 2,
+            block_private_outbound: false,
+            bulkhead: FallbackBulkheadConfig::default(),
+        })
+        .unwrap();
+        let srv_task = tokio::spawn(async move {
+            let _ = srv_rt.serve_with_listener(srv_listener).await;
+        });
+
+        let udp_echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = udp_echo.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut b = [0u8; 1024];
+            while let Ok((n, peer)) = udp_echo.recv_from(&mut b).await {
+                let _ = udp_echo.send_to(&b[..n], peer).await;
+            }
+        });
+
+        let pool = VeilClientPool::new(VeilClientConfig {
+            server_host: "127.0.0.1".to_string(),
+            server_port: srv_addr.port(),
+            credential: ipsk,
+            mode: VeilDeployMode::Shadow,
+            sni: "www.microsoft.com".to_string(),
+            fingerprint: "chrome".to_string(),
+            enable_h2_tcp: true,
+            enable_h3_quic: false,
+            force_inner_aead: false,
+            shaping: ShapingProfile::Balanced,
+            pinned_cert_sha256: Vec::new(),
+            verify_cert_name: String::new(),
+            so_mark: None,
+            max_carriers: 1,
+            buffer_pool_mb: 4,
+        })
+        .unwrap();
+        let (bridge_addr, _stop) = pool
+            .spawn_local_mixed_bridge("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+
+        // 建立 SOCKS5 UDP ASSOCIATE (CMD = 0x03)
+        let mut ctrl = TcpStream::connect(bridge_addr).await.unwrap();
+        ctrl.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut g = [0u8; 2];
+        ctrl.read_exact(&mut g).await.unwrap();
+        ctrl.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        let mut rep = [0u8; 10];
+        ctrl.read_exact(&mut rep).await.unwrap();
+        assert_eq!(rep[1], 0x00);
+        let relay_udp_port = u16::from_be_bytes([rep[8], rep[9]]);
+        let relay_udp_addr: SocketAddr = format!("127.0.0.1:{relay_udp_port}").parse().unwrap();
+
+        let client_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let IpAddr::V4(eip) = echo_addr.ip() else {
+            panic!("ipv4");
+        };
+        for seq in 0..40u8 {
+            let mut pkt = vec![0x00, 0x00, 0x00, 0x01];
+            pkt.extend_from_slice(&eip.octets());
+            pkt.extend_from_slice(&echo_addr.port().to_be_bytes());
+            pkt.push(seq);
+            client_udp.send_to(&pkt, relay_udp_addr).await.unwrap();
+            let mut rbuf = [0u8; 64];
+            let (rn, _) = tokio::time::timeout(Duration::from_secs(2), client_udp.recv_from(&mut rbuf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(rbuf[rn - 1], seq);
+        }
+
+        srv_task.abort();
     }
 }

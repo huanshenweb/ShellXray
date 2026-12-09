@@ -483,6 +483,14 @@ pub fn generate_runtime_config_with_veil(
             }));
         }
         RoutingMode::Global => {
+            if cfg.block_quic_foreign {
+                rules.push(json!({
+                    "type": "field",
+                    "network": "udp",
+                    "port": 443,
+                    "outboundTag": "block"
+                }));
+            }
             rules.push(json!({
                 "type": "field",
                 "network": "tcp,udp",
@@ -502,6 +510,14 @@ pub fn generate_runtime_config_with_veil(
                     "outboundTag": "direct"
                 }));
             }
+            if cfg.block_quic_foreign {
+                rules.push(json!({
+                    "type": "field",
+                    "network": "udp",
+                    "port": 443,
+                    "outboundTag": "block"
+                }));
+            }
             rules.push(json!({
                 "type": "field",
                 "network": "tcp,udp",
@@ -510,6 +526,15 @@ pub fn generate_runtime_config_with_veil(
         }
         RoutingMode::GfwList => {
             if has_geo {
+                if cfg.block_quic_foreign {
+                    rules.push(json!({
+                        "type": "field",
+                        "network": "udp",
+                        "port": 443,
+                        "domain": ["geosite:geolocation-!cn"],
+                        "outboundTag": "block"
+                    }));
+                }
                 rules.push(json!({
                     "type": "field",
                     "domain": ["geosite:geolocation-!cn"],
@@ -571,7 +596,7 @@ pub fn generate_runtime_config_with_veil(
             "levels": {
                 "0": {
                     "handshake": 4,
-                    "connIdle": 120,
+                    "connIdle": 300,
                     "uplinkOnly": 2,
                     "downlinkOnly": 5
                 }
